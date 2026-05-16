@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::{fs, slice};
 
+use bytemuck::PodCastError;
 use memmap2::MmapRaw;
 
 use super::*;
@@ -112,6 +113,38 @@ impl UniversalRead for MmapFile {
         let mmap = self.as_bytes::<P>();
         let bytes = read_bytes(mmap, range)?;
         Ok(ACow::Borrowed(bytes))
+    }
+
+    #[inline]
+    fn read_batch<P: AccessPattern, T: bytemuck::Pod, U: UserData>(
+        &self,
+        ranges: impl IntoIterator<Item = (U, ReadRange)>,
+        mut callback: impl FnMut(U, &[T]) -> Result<()>,
+    ) -> Result<()> {
+        // Override the provided method for better performance.
+        // The primary bottleneck is bytemuck casting. Here we do it once per
+        // batch instead of every read.
+        let mmap = self.as_bytes::<P>();
+        let typed_mmap: &[T] = bytemuck::cast_slice(mmap);
+        for (user_data, range) in ranges {
+            let byte_offset = range.byte_offset;
+            if !byte_offset.is_multiple_of(size_of::<T>() as u64) {
+                return Err(UniversalIoError::BytemuckCast(
+                    PodCastError::AlignmentMismatch,
+                ));
+            }
+            let item_start = (byte_offset / size_of::<T>() as u64) as usize;
+            let item_end = item_start + range.length as usize;
+            let items = typed_mmap.get(item_start..item_end).ok_or_else(|| {
+                UniversalIoError::OutOfBounds {
+                    start: byte_offset,
+                    end: byte_offset + range.length * size_of::<T>() as u64,
+                    elements: typed_mmap.len(),
+                }
+            })?;
+            callback(user_data, items)?;
+        }
+        Ok(())
     }
 
     fn len<T>(&self) -> Result<u64> {
