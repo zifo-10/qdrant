@@ -1,0 +1,137 @@
+use std::collections::HashSet;
+use std::num::NonZeroU32;
+use std::sync::Arc;
+
+use ahash::AHashMap;
+use common::budget::ResourceBudget;
+use segment::types::Distance;
+use tempfile::{Builder, TempDir};
+
+use super::{COLLECTION_NAME, DIM, PEER_ID, SHARD_COUNT};
+use crate::collection::{Collection, RequestShardTransfer};
+use crate::config::{CollectionConfigInternal, CollectionParams, WalConfig};
+use crate::operations::shared_storage_config::SharedStorageConfig;
+use crate::operations::types::VectorsConfig;
+use crate::operations::vector_params_builder::VectorParamsBuilder;
+use crate::optimizers_builder::OptimizersConfig;
+use crate::shards::channel_service::ChannelService;
+use crate::shards::collection_shard_distribution::CollectionShardDistribution;
+use crate::shards::replica_set::replica_set_state::ReplicaState;
+use crate::shards::replica_set::{AbortShardTransfer, ChangePeerFromState};
+use crate::shards::shard::{PeerId, ShardId};
+
+pub(super) async fn fixture() -> (TempDir, TempDir, Collection) {
+    let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+    let snapshots_dir = Builder::new().prefix("test_snapshots").tempdir().unwrap();
+
+    let wal_config = WalConfig {
+        wal_capacity_mb: 1,
+        wal_segments_ahead: 0,
+        wal_retain_closed: 1,
+    };
+
+    let collection_params = CollectionParams {
+        vectors: VectorsConfig::Single(VectorParamsBuilder::new(DIM, Distance::Dot).build()),
+        shard_number: NonZeroU32::new(SHARD_COUNT).unwrap(),
+        replication_factor: NonZeroU32::new(1).unwrap(),
+        write_consistency_factor: NonZeroU32::new(1).unwrap(),
+        ..CollectionParams::empty()
+    };
+
+    // Aggressive optimizer config so segment optimizations fire during this test:
+    // - `max_optimization_threads = None` because `OptimizersConfig::fixture()` sets `Some(0)`
+    //   which disables optimization entirely.
+    // - Small `max_segment_size` + tiny `indexing_threshold` force multiple small segments and
+    //   trigger indexing on dim=4 vectors which would otherwise never reach the default 100MB.
+    let optimizer_config = OptimizersConfig {
+        deleted_threshold: 0.1,
+        vacuum_min_vector_number: 100,
+        default_segment_number: 2,
+        max_segment_size: Some(1),
+        #[expect(deprecated)]
+        memmap_threshold: None,
+        indexing_threshold: Some(1),
+        flush_interval_sec: 1,
+        max_optimization_threads: None,
+        prevent_unoptimized: None,
+    };
+
+    let config = CollectionConfigInternal {
+        params: collection_params,
+        optimizer_config,
+        wal_config,
+        hnsw_config: Default::default(),
+        quantization_config: Default::default(),
+        strict_mode_config: Default::default(),
+        uuid: None,
+        metadata: None,
+    };
+
+    let shards: AHashMap<ShardId, HashSet<PeerId>> = (0..SHARD_COUNT)
+        .map(|i| (i, HashSet::from([PEER_ID])))
+        .collect();
+
+    let collection = Collection::new(
+        COLLECTION_NAME.to_string(),
+        PEER_ID,
+        collection_dir.path(),
+        snapshots_dir.path(),
+        &config,
+        Arc::new(SharedStorageConfig::default()),
+        CollectionShardDistribution { shards },
+        None,
+        ChannelService::default(),
+        dummy_on_replica_failure(),
+        dummy_request_shard_transfer(),
+        dummy_abort_shard_transfer(),
+        None,
+        None,
+        ResourceBudget::default(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    for shard_id in 0..SHARD_COUNT {
+        collection
+            .set_shard_replica_state(shard_id, PEER_ID, ReplicaState::Active, None)
+            .await
+            .expect("failed to activate shard");
+    }
+
+    (collection_dir, snapshots_dir, collection)
+}
+
+pub(super) async fn reopen_collection(
+    collection_dir: &TempDir,
+    snapshots_dir: &TempDir,
+) -> Collection {
+    Collection::load(
+        COLLECTION_NAME.to_string(),
+        PEER_ID,
+        collection_dir.path(),
+        snapshots_dir.path(),
+        Arc::new(SharedStorageConfig::default()),
+        ChannelService::default(),
+        dummy_on_replica_failure(),
+        dummy_request_shard_transfer(),
+        dummy_abort_shard_transfer(),
+        None,
+        None,
+        ResourceBudget::default(),
+        None,
+    )
+    .await
+}
+
+fn dummy_on_replica_failure() -> ChangePeerFromState {
+    Arc::new(move |_peer_id, _shard_id, _from_state| {})
+}
+
+fn dummy_request_shard_transfer() -> RequestShardTransfer {
+    Arc::new(move |_transfer| {})
+}
+
+fn dummy_abort_shard_transfer() -> AbortShardTransfer {
+    Arc::new(|_transfer, _reason| {})
+}

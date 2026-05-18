@@ -3,6 +3,7 @@ mod deferred_points_tests;
 mod fix_payload_indices;
 pub mod fixtures;
 mod hw_metrics;
+mod model_test;
 mod payload;
 mod points_dedup;
 mod query_prefetch_offset_limit;
