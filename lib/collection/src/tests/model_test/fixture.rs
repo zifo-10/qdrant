@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use ahash::AHashMap;
 use common::budget::ResourceBudget;
-use segment::types::Distance;
+use common::counter::hardware_accumulator::HwMeasurementAcc;
+use segment::types::{Distance, PayloadFieldSchema, PayloadSchemaType};
 use tempfile::{Builder, TempDir};
 
 use super::{COLLECTION_NAME, DIM, PEER_ID, SHARD_COUNT};
@@ -98,6 +99,18 @@ pub(super) async fn fixture() -> (TempDir, TempDir, Collection) {
             .await
             .expect("failed to activate shard");
     }
+
+    // Eagerly index `num`. The test relies on it staying indexed (e.g. for ordered scroll), so
+    // we never drop it — only the `tag` index is randomly toggled during the run.
+    collection
+        .create_payload_index_with_wait(
+            "num".parse().unwrap(),
+            PayloadFieldSchema::FieldType(PayloadSchemaType::Integer),
+            true,
+            HwMeasurementAcc::new(),
+        )
+        .await
+        .expect("failed to create eager num index");
 
     (collection_dir, snapshots_dir, collection)
 }

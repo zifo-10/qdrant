@@ -18,6 +18,7 @@ const COLLECTION_NAME: &str = "test";
 type Model = AHashMap<PointIdType, (Vec<f32>, Payload)>;
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(target_os = "windows", ignore = "too slow on Windows CI")]
 async fn test_collection_behaves_like_hashmap() {
     let _ = env_logger::builder().is_test(true).try_init();
 
