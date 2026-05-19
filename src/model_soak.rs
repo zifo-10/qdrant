@@ -1,4 +1,5 @@
 use clap::Parser;
+use collection::profiling::interface::init_requests_profile_collector;
 use common::flags::{FeatureFlags, init_feature_flags};
 use common::mmap::MULTI_MMAP_SUPPORT_CHECK_RESULT;
 
@@ -32,6 +33,7 @@ async fn main() {
     // The fixture writes to /tmp (tmpfs/ext4) which supports mmap fine — skip the filesystem
     // probe `main.rs` does for production storage paths.
     let _ = MULTI_MMAP_SUPPORT_CHECK_RESULT.set(true);
+    init_requests_profile_collector(tokio::runtime::Handle::current());
     let args = Args::parse();
     println!(
         "model_soak: seed={} op_num={} shard_count={} id_pool={}",
