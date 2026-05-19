@@ -78,10 +78,32 @@ impl Op {
             35, // Upsert
             15, // UpsertBatch
             12, // Delete
-            // DeleteByFilter weight 0: live result diverges from WAL replay when the segment
-            // optimizer is active concurrently — appears to be a real engine-side flake, not a
-            // model bug (confirmed: disabling the optimizer makes this op stable; re-enabling it
-            // here makes the test flaky 2-of-3 runs).
+            // DeleteByFilter is disabled (weight 0) because it surfaces a real engine-side race
+            // between point deletion and the optimizer's proxy-segment installation.
+            //
+            // Two symptoms reproduce with this op enabled + the optimizer running:
+            //   1. `debug_assert!` panic at `segment/read_view/search.rs:145` — search returns
+            //      an internal_id that is no longer in the wrapped segment's id_tracker.
+            //   2. Post-reload count mismatch — the reloaded collection has more points than
+            //      the model, suggesting some live-time deletions didn't survive WAL replay.
+            //
+            // Root cause sketch (see segment_ops.rs:306 and proxy_segment/mod.rs:48-77):
+            //   - `Segment::delete_point_internal` drops the id_tracker mapping but
+            //     intentionally does NOT delete the vector (block at l.333-343 is disabled
+            //     because of segment flush ordering — comment in the engine).
+            //   - HNSW relies on a `deleted_points` bitslice to filter out deleted entries.
+            //   - When the optimizer wraps a segment, `ProxySegment::new` snapshots the
+            //     wrapped segment's deletion bitmap once. Subsequent searches through the
+            //     proxy override HNSW's bitslice with the proxy's `deleted_mask`.
+            //   - The proxy is constructed BEFORE the segment-holder's exclusive lock is
+            //     taken for the swap (optimize.rs:728-753). Deletions landing in that window
+            //     mutate the wrapped segment's id_tracker directly. The proxy's snapshotted
+            //     `deleted_mask` doesn't include them, so a later proxy-routed search lets
+            //     the orphaned internal_id past the filter → panic at search.rs:145.
+            //
+            // Re-enable once the engine-side race is fixed (smallest plausible fix: snapshot
+            // `deleted_mask` after the holder write lock is held, or union the wrapped's
+            // current bitmap into the proxy's mask at search time).
             0, // DeleteByFilter
             8, // SetPayload
             5, // OverwritePayload
@@ -197,7 +219,32 @@ impl Op {
     }
 }
 
+// ───── payload value pools ────────────────────────────────────────────────
+//
+// Each non-numeric field is sampled from a small discrete pool. Pools are kept small enough
+// that filter ranges have plenty of "clearly in" and "clearly out" points to avoid floating-
+// point boundary flakes between the engine and the model.
+
 const TAGS: [&str; 3] = ["a", "b", "c"];
+const FLOATS: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+const DATETIMES: [&str; 5] = [
+    "2023-01-15T00:00:00Z",
+    "2023-04-15T00:00:00Z",
+    "2023-07-15T00:00:00Z",
+    "2023-10-15T00:00:00Z",
+    "2023-12-31T00:00:00Z",
+];
+const TEXTS: [&str; 4] = [
+    "alpha beta gamma",
+    "alpha delta",
+    "beta epsilon",
+    "gamma delta zeta",
+];
+// Geo coords live in a small EU-shaped rectangle, snapped to 0.1 degree.
+const GEO_LAT_LO: f64 = 40.0;
+const GEO_LAT_HI: f64 = 50.0;
+const GEO_LON_LO: f64 = -10.0;
+const GEO_LON_HI: f64 = 10.0;
 
 pub(super) fn match_num_filter(num: i64) -> Filter {
     Filter::new_must(Condition::Field(FieldCondition::new_match(
@@ -279,12 +326,16 @@ fn upsert_fallback(rng: &mut impl Rng) -> Op {
 }
 
 fn random_payload_keys(rng: &mut impl Rng) -> Vec<JsonPath> {
-    let mut keys = Vec::new();
-    if rng.random_bool(0.5) {
-        keys.push("num".parse().unwrap());
-    }
-    if rng.random_bool(0.5) || keys.is_empty() {
-        keys.push("tag".parse().unwrap());
+    let all_keys = ["num", "tag", "f", "b", "d", "g", "t"];
+    let mut keys: Vec<JsonPath> = all_keys
+        .iter()
+        .filter(|_| rng.random_bool(0.4))
+        .map(|k| k.parse().unwrap())
+        .collect();
+    // Guarantee at least one key so DeletePayload always has work to do.
+    if keys.is_empty() {
+        let pick = all_keys.choose(rng).unwrap();
+        keys.push(pick.parse().unwrap());
     }
     keys
 }
@@ -299,7 +350,28 @@ fn random_payload(rng: &mut impl Rng) -> Payload {
     if rng.random_bool(0.5) {
         map.insert("tag".to_string(), Value::from(random_tag(rng)));
     }
+    // Always-on fields — payload mutation ops (Set/Overwrite/Delete/Clear) can still drop them.
+    map.insert("f".to_string(), Value::from(*FLOATS.choose(rng).unwrap()));
+    map.insert("b".to_string(), Value::from(rng.random_bool(0.5)));
+    map.insert(
+        "d".to_string(),
+        Value::from(*DATETIMES.choose(rng).unwrap()),
+    );
+    let (lat, lon) = random_geo_coords(rng);
+    let mut geo = Map::new();
+    geo.insert("lat".to_string(), Value::from(lat));
+    geo.insert("lon".to_string(), Value::from(lon));
+    map.insert("g".to_string(), Value::Object(geo));
+    map.insert("t".to_string(), Value::from(*TEXTS.choose(rng).unwrap()));
     Payload(map)
+}
+
+fn random_geo_coords(rng: &mut impl Rng) -> (f64, f64) {
+    // 0.1-degree snapping: ≈11km separation between adjacent positions, well above any
+    // Haversine FP imprecision a radius filter could land on.
+    let lat = (rng.random_range(GEO_LAT_LO..GEO_LAT_HI) * 10.0).round() / 10.0;
+    let lon = (rng.random_range(GEO_LON_LO..GEO_LON_HI) * 10.0).round() / 10.0;
+    (lat, lon)
 }
 
 fn random_point(rng: &mut impl Rng) -> (PointIdType, Vec<f32>, Payload) {

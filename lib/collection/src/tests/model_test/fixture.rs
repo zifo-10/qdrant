@@ -100,17 +100,27 @@ pub(super) async fn fixture() -> (TempDir, TempDir, Collection) {
             .expect("failed to activate shard");
     }
 
-    // Eagerly index `num`. The test relies on it staying indexed (e.g. for ordered scroll), so
-    // we never drop it — only the `tag` index is randomly toggled during the run.
-    collection
-        .create_payload_index_with_wait(
-            "num".parse().unwrap(),
-            PayloadFieldSchema::FieldType(PayloadSchemaType::Integer),
-            true,
-            HwMeasurementAcc::new(),
-        )
-        .await
-        .expect("failed to create eager num index");
+    // Eagerly index all "always-on" payload fields so filter ops run through the index path.
+    // `tag` is left out — the test toggles it via Op::CreateIndex / Op::DropIndex.
+    let eager_indices: &[(&str, PayloadSchemaType)] = &[
+        ("num", PayloadSchemaType::Integer),
+        ("f", PayloadSchemaType::Float),
+        ("b", PayloadSchemaType::Bool),
+        ("d", PayloadSchemaType::Datetime),
+        ("g", PayloadSchemaType::Geo),
+        ("t", PayloadSchemaType::Text),
+    ];
+    for (field, schema) in eager_indices {
+        collection
+            .create_payload_index_with_wait(
+                field.parse().unwrap(),
+                PayloadFieldSchema::FieldType(*schema),
+                true,
+                HwMeasurementAcc::new(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("failed to create eager `{field}` index: {e:?}"));
+    }
 
     (collection_dir, snapshots_dir, collection)
 }
