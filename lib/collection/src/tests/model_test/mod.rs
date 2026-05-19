@@ -3,7 +3,7 @@ mod fixture;
 mod op;
 mod verify;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use segment::types::{Payload, PointIdType, VectorNameBuf};
 use sparse::common::sparse_vector::SparseVector;
 
@@ -15,13 +15,53 @@ const ID_POOL: u64 = 500;
 const N_OPS: usize = 10000;
 const COLLECTION_NAME: &str = "test";
 
-// Named vectors declared by the fixture. Every point always populates all three on initial
-// upsert; ops like `UpdateVectors`/`DeleteVectors` change the per-point map after that.
-pub(super) const VEC_A_NAME: &str = "a";
-pub(super) const VEC_A_DIM: u64 = 4;
-pub(super) const VEC_B_NAME: &str = "b";
-pub(super) const VEC_B_DIM: u64 = 6;
-pub(super) const SPARSE_NAME: &str = "s";
+/// Static metadata for every vector name the test might ever activate. Three names start
+/// active in the fixture; the remaining two are exclusively reachable through
+/// `Op::CreateVectorName`.
+pub(super) const ALL_CANDIDATES: &[VectorCandidate] = &[
+    VectorCandidate {
+        name: "a",
+        kind: VectorKind::Dense(4),
+    },
+    VectorCandidate {
+        name: "b",
+        kind: VectorKind::Dense(6),
+    },
+    VectorCandidate {
+        name: "c",
+        kind: VectorKind::Dense(5),
+    },
+    VectorCandidate {
+        name: "s",
+        kind: VectorKind::Sparse,
+    },
+    VectorCandidate {
+        name: "u",
+        kind: VectorKind::Sparse,
+    },
+];
+
+/// Names present in the collection schema at fixture time.
+pub(super) const INITIAL_ACTIVE: &[&str] = &["a", "b", "s"];
+
+pub(super) struct VectorCandidate {
+    pub(super) name: &'static str,
+    pub(super) kind: VectorKind,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(super) enum VectorKind {
+    Dense(u64),
+    Sparse,
+}
+
+pub(super) fn kind_of(name: &str) -> VectorKind {
+    ALL_CANDIDATES
+        .iter()
+        .find(|c| c.name == name)
+        .map(|c| c.kind)
+        .unwrap_or_else(|| panic!("unknown vector name: {name}"))
+}
 
 type Model = AHashMap<PointIdType, ModelEntry>;
 
@@ -46,12 +86,14 @@ async fn test_collection_behaves_like_hashmap() {
 
     let (collection_dir, snapshots_dir, collection) = fixture::fixture().await;
     let mut model: Model = AHashMap::new();
+    let mut active_names: AHashSet<VectorNameBuf> =
+        INITIAL_ACTIVE.iter().map(|s| s.to_string()).collect();
     let rng = &mut rand::make_rng::<rand::rngs::SmallRng>();
 
     for i in 0..N_OPS {
-        let op = op::Op::random(rng, &model);
+        let op = op::Op::random(rng, &model, &active_names);
         log::debug!("op:{i} {op:?}");
-        apply::apply(&collection, &mut model, &op).await;
+        apply::apply(&collection, &mut model, &mut active_names, &op).await;
         assert_eq!(
             verify::count_all(&collection).await,
             model.len(),

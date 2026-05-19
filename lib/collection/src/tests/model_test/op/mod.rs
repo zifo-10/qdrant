@@ -1,22 +1,29 @@
+mod generators;
+
 use ahash::AHashSet;
 use api::rest::RecommendStrategy;
+use generators::{
+    random_direction, random_distinct_ids, random_distinct_points, random_existing_ids, random_num,
+    random_partial_named_vectors, random_payload, random_payload_keys, random_point,
+    random_query_for_name, random_recommend_strategy, random_tag, random_update_mode,
+    random_vector_name, random_vector_name_subset, upsert_fallback,
+};
 use rand::distr::weighted::WeightedIndex;
 use rand::prelude::Distribution;
 use rand::seq::{IndexedRandom, IteratorRandom};
 use rand::{Rng, RngExt};
 use segment::data_types::order_by::Direction;
+use segment::data_types::vector_name_config::{
+    DenseVectorConfig, SparseVectorConfig, VectorNameConfig,
+};
 use segment::json_path::JsonPath;
 use segment::types::{
-    Condition, ExtendedPointId, FieldCondition, Filter, Match, Payload, PayloadFieldSchema,
+    Condition, Distance, FieldCondition, Filter, Match, Payload, PayloadFieldSchema,
     PayloadSchemaType, PointIdType, VectorNameBuf,
 };
-use serde_json::{Map, Value};
 use sparse::common::sparse_vector::SparseVector;
 
-use super::{
-    ID_POOL, Model, ModelEntry, SPARSE_NAME, VEC_A_DIM, VEC_A_NAME, VEC_B_DIM, VEC_B_NAME,
-    VectorValue,
-};
+use super::{ALL_CANDIDATES, Model, ModelEntry, VectorKind, VectorValue};
 use crate::operations::point_ops::UpdateMode;
 
 /// Operations driven against both the live `Collection` and the model.
@@ -93,13 +100,28 @@ pub(super) enum Op {
         strategy: RecommendStrategy,
         vector_name: VectorNameBuf,
     },
+    /// Add a new named vector to the collection schema. Existing points have no value for the
+    /// new name until a later `UpdateVectors` fills it in. The name is drawn from the static
+    /// pool (see `ALL_CANDIDATES`) and must currently be inactive.
+    CreateVectorName {
+        name: VectorNameBuf,
+        config: VectorNameConfig,
+    },
+    /// Remove a named vector from the collection schema. All points lose any value for that
+    /// name. At least one name must remain active; the random selector skips this op when
+    /// the active set has only one entry.
+    DeleteVectorName(VectorNameBuf),
 }
 
 /// Per-point named-vector payload — used by Upsert/UpsertBatch/UpdateVectors/UpsertConditional.
 pub(super) type NamedVectors = ahash::AHashMap<VectorNameBuf, VectorValue>;
 
 impl Op {
-    pub(super) fn random(rng: &mut impl Rng, model: &Model) -> Self {
+    pub(super) fn random(
+        rng: &mut impl Rng,
+        model: &Model,
+        active: &AHashSet<VectorNameBuf>,
+    ) -> Self {
         let workload = WeightedIndex::new([
             35, // Upsert
             15, // UpsertBatch
@@ -149,38 +171,59 @@ impl Op {
             4, // ScrollFilteredByTag
             4, // ScrollOrdered
             4, // Recommend
+            // CreateVectorName / DeleteVectorName disabled (weight 0): the engine surfaces
+            // races between schema mutation and concurrent search/optimization.
+            //
+            // Observed symptoms with these ops enabled + optimizer active:
+            //   - Background optimizer errors with "Cannot update from other segment because
+            //     it is missing vector name X" — the optimizer rotates segments while some
+            //     don't yet have the new vector schema.
+            //   - Search fails with "Not existing vector name error: X" when the request
+            //     reaches a segment that hasn't received the CreateVectorName op yet.
+            //
+            // `Collection::create_named_vector` updates the persisted CollectionParams and
+            // calls `update_all_local(..., WaitUntil::Wal, ...)` followed by
+            // `recreate_optimizers_blocking()`. The WAL-only wait returns before segments
+            // are guaranteed to have the new schema; subsequent reads / optimizer passes
+            // can hit segments that are still on the old schema. Similar shape to the
+            // `DeleteByFilter` race above.
+            //
+            // Re-enable once schema mutation either waits until visible or coordinates with
+            // in-flight optimization.
+            0, // CreateVectorName
+            0, // DeleteVectorName
         ])
         .unwrap();
 
         match workload.sample(rng) {
             0 => {
-                let (id, vecs, payload) = random_point(rng);
+                let (id, vecs, payload) = random_point(rng, active);
                 Op::Upsert(id, vecs, payload)
             }
-            1 => Op::UpsertBatch(random_distinct_points(rng, 2..=5)),
+            1 => Op::UpsertBatch(random_distinct_points(rng, active, 2..=5)),
             2 => Op::Delete(random_distinct_ids(rng, 1..=3)),
             3 => Op::DeleteByFilter(random_num(rng)),
             4 => {
                 let Some(ids) = random_existing_ids(rng, model, 3) else {
-                    return upsert_fallback(rng);
+                    return upsert_fallback(rng, active);
                 };
                 Op::SetPayload(ids, random_payload(rng))
             }
             5 => {
                 let Some(ids) = random_existing_ids(rng, model, 3) else {
-                    return upsert_fallback(rng);
+                    return upsert_fallback(rng, active);
                 };
                 Op::OverwritePayload(ids, random_payload(rng))
             }
             6 => {
                 let Some(ids) = random_existing_ids(rng, model, 3) else {
-                    return upsert_fallback(rng);
+                    return upsert_fallback(rng, active);
                 };
                 Op::DeletePayload(ids, random_payload_keys(rng))
             }
             7 => {
                 let Some(ids) = random_existing_ids(rng, model, 3) else {
-                    return upsert_fallback(rng);
+                    return upsert_fallback(rng, active);
                 };
                 Op::ClearPayload(ids)
             }
@@ -194,7 +237,7 @@ impl Op {
             10 => Op::Retrieve(random_distinct_ids(rng, 1..=5)),
             11 => Op::CountByNum(random_num(rng)),
             12 => {
-                let vector_name = random_vector_name(rng).to_string();
+                let vector_name = random_vector_name(rng, active);
                 let query = random_query_for_name(rng, &vector_name);
                 Op::Search {
                     vector_name,
@@ -205,17 +248,17 @@ impl Op {
                 }
             }
             13 => Op::UpsertConditional {
-                points: random_distinct_points(rng, 1..=3),
+                points: random_distinct_points(rng, active, 1..=3),
                 condition_num: random_num(rng),
                 mode: random_update_mode(rng),
             },
             14 => {
                 let Some(ids) = random_existing_ids(rng, model, 3) else {
-                    return upsert_fallback(rng);
+                    return upsert_fallback(rng, active);
                 };
                 let mut points = Vec::with_capacity(ids.len());
                 for id in ids {
-                    points.push((id, random_partial_named_vectors(rng)));
+                    points.push((id, random_partial_named_vectors(rng, active)));
                 }
                 let condition_num = rng.random_bool(0.5).then(|| random_num(rng));
                 Op::UpdateVectors {
@@ -225,16 +268,16 @@ impl Op {
             }
             15 => {
                 let Some(ids) = random_existing_ids(rng, model, 3) else {
-                    return upsert_fallback(rng);
+                    return upsert_fallback(rng, active);
                 };
                 Op::DeleteVectors {
                     ids,
-                    names: random_vector_name_subset(rng),
+                    names: random_vector_name_subset(rng, active),
                 }
             }
             16 => Op::DeleteVectorsByFilter {
                 num: random_num(rng),
-                names: random_vector_name_subset(rng),
+                names: random_vector_name_subset(rng, active),
             },
             17 => Op::ScrollFilteredByNum(random_num(rng)),
             18 => Op::CountByTag(random_tag(rng).to_string()),
@@ -243,14 +286,14 @@ impl Op {
             21 => {
                 // Positives + negatives must both have the chosen vector populated, else the
                 // engine errors (e.g. "Positive vectors should not be empty with `average`").
-                let vector_name = random_vector_name(rng).to_string();
+                let vector_name = random_vector_name(rng, active);
                 let eligible: Vec<PointIdType> = model
                     .iter()
                     .filter(|(_, entry)| entry.vectors.contains_key(&vector_name))
                     .map(|(id, _)| *id)
                     .collect();
                 if eligible.is_empty() {
-                    return upsert_fallback(rng);
+                    return upsert_fallback(rng, active);
                 }
                 let n_pos = rng.random_range(1..=3).min(eligible.len());
                 let positive: Vec<PointIdType> = eligible.iter().copied().sample(rng, n_pos);
@@ -269,42 +312,48 @@ impl Op {
                     vector_name,
                 }
             }
+            22 => {
+                // CreateVectorName: pick a candidate currently absent from the active set.
+                // If all candidates are active, fall back to a regular upsert.
+                let inactive: Vec<&'static super::VectorCandidate> = ALL_CANDIDATES
+                    .iter()
+                    .filter(|c| !active.contains(c.name))
+                    .collect();
+                if inactive.is_empty() {
+                    return upsert_fallback(rng, active);
+                }
+                let pick = inactive.choose(rng).unwrap();
+                let config = match pick.kind {
+                    VectorKind::Dense(dim) => VectorNameConfig::dense(DenseVectorConfig {
+                        size: dim as usize,
+                        distance: Distance::Dot,
+                        multivector_config: None,
+                        datatype: None,
+                    }),
+                    VectorKind::Sparse => VectorNameConfig::sparse(SparseVectorConfig {
+                        modifier: None,
+                        datatype: None,
+                    }),
+                };
+                Op::CreateVectorName {
+                    name: pick.name.to_string(),
+                    config,
+                }
+            }
+            23 => {
+                // DeleteVectorName: at least one name must remain active.
+                if active.len() < 2 {
+                    return upsert_fallback(rng, active);
+                }
+                let name = active.iter().choose(rng).unwrap().clone();
+                Op::DeleteVectorName(name)
+            }
             n => panic!("unexpected op index {n}"),
         }
     }
 }
 
-// ───── payload value pools ────────────────────────────────────────────────
-//
-// Each non-numeric field is sampled from a small discrete pool. Pools are kept small enough
-// that filter ranges have plenty of "clearly in" and "clearly out" points to avoid floating-
-// point boundary flakes between the engine and the model.
-
-const TAGS: [&str; 3] = ["a", "b", "c"];
-const FLOATS: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
-const DATETIMES: [&str; 5] = [
-    "2023-01-15T00:00:00Z",
-    "2023-04-15T00:00:00Z",
-    "2023-07-15T00:00:00Z",
-    "2023-10-15T00:00:00Z",
-    "2023-12-31T00:00:00Z",
-];
-const TEXTS: [&str; 4] = [
-    "alpha beta gamma",
-    "alpha delta",
-    "beta epsilon",
-    "gamma delta zeta",
-];
-// Geo coords live in a small EU-shaped rectangle, snapped to 0.1 degree.
-const GEO_LAT_LO: f64 = 40.0;
-const GEO_LAT_HI: f64 = 50.0;
-const GEO_LON_LO: f64 = -10.0;
-const GEO_LON_HI: f64 = 10.0;
-
-// Sparse vector generation parameters.
-const SPARSE_DIM_SPACE: u32 = 32; // indices are drawn from 0..SPARSE_DIM_SPACE
-const SPARSE_NNZ_MIN: usize = 1; // at least one nonzero so the engine has something to index
-const SPARSE_NNZ_MAX: usize = 6;
+// ───── shared filter constructors + predicates ─────────────────────────────
 
 pub(super) fn match_num_filter(num: i64) -> Filter {
     Filter::new_must(Condition::Field(FieldCondition::new_match(
@@ -362,222 +411,5 @@ pub(super) fn canonical_sparse(sv: &SparseVector) -> SparseVector {
     SparseVector {
         indices: pairs.iter().map(|(i, _)| *i).collect(),
         values: pairs.iter().map(|(_, v)| *v).collect(),
-    }
-}
-
-fn random_tag(rng: &mut impl Rng) -> &'static str {
-    TAGS.choose(rng).unwrap()
-}
-
-fn random_id(rng: &mut impl Rng) -> PointIdType {
-    ExtendedPointId::NumId(rng.random_range(0..ID_POOL))
-}
-
-fn random_num(rng: &mut impl Rng) -> i64 {
-    rng.random_range(0..100i64)
-}
-
-fn random_distinct_ids(
-    rng: &mut impl Rng,
-    range: std::ops::RangeInclusive<usize>,
-) -> Vec<PointIdType> {
-    let n = rng.random_range(range);
-    let mut seen = AHashSet::new();
-    let mut ids = Vec::with_capacity(n);
-    while ids.len() < n {
-        let id = random_id(rng);
-        if seen.insert(id) {
-            ids.push(id);
-        }
-    }
-    ids
-}
-
-/// Sample up to `max` ids from the model. Returns `None` if the model is empty so the caller
-/// can fall back to an Upsert (see `upsert_fallback`).
-fn random_existing_ids(rng: &mut impl Rng, model: &Model, max: usize) -> Option<Vec<PointIdType>> {
-    if model.is_empty() {
-        return None;
-    }
-    let n = rng.random_range(1..=max).min(model.len());
-    Some(model.keys().copied().sample(rng, n))
-}
-
-/// When an op needs existing ids but the model is empty, replace it with a simple Upsert so
-/// the workload still makes progress.
-fn upsert_fallback(rng: &mut impl Rng) -> Op {
-    let (id, vecs, payload) = random_point(rng);
-    Op::Upsert(id, vecs, payload)
-}
-
-fn random_payload_keys(rng: &mut impl Rng) -> Vec<JsonPath> {
-    let all_keys = ["num", "tag", "f", "b", "d", "g", "t"];
-    let mut keys: Vec<JsonPath> = all_keys
-        .iter()
-        .filter(|_| rng.random_bool(0.4))
-        .map(|k| k.parse().unwrap())
-        .collect();
-    // Guarantee at least one key so DeletePayload always has work to do.
-    if keys.is_empty() {
-        let pick = all_keys.choose(rng).unwrap();
-        keys.push(pick.parse().unwrap());
-    }
-    keys
-}
-
-// ───── vector generators ────────────────────────────────────────────────────
-
-fn random_dense_vec(rng: &mut impl Rng, dim: u64) -> Vec<f32> {
-    (0..dim).map(|_| rng.random_range(0.0..1.0)).collect()
-}
-
-fn random_sparse_vector(rng: &mut impl Rng) -> SparseVector {
-    let nnz = rng.random_range(SPARSE_NNZ_MIN..=SPARSE_NNZ_MAX);
-    let mut indices: Vec<u32> = (0..SPARSE_DIM_SPACE).sample(rng, nnz);
-    indices.sort_unstable();
-    // Use a small discrete value pool so values round-trip exactly (no FP equality risk).
-    let values: Vec<f32> = (0..nnz)
-        .map(|_| *[0.25_f32, 0.5, 0.75, 1.0].choose(rng).unwrap())
-        .collect();
-    canonical_sparse(&SparseVector { indices, values })
-}
-
-/// All three named vectors populated — used by initial Upsert/Batch/Conditional.
-fn random_named_vectors(rng: &mut impl Rng) -> NamedVectors {
-    let mut map = NamedVectors::default();
-    map.insert(
-        VEC_A_NAME.to_string(),
-        VectorValue::Dense(random_dense_vec(rng, VEC_A_DIM)),
-    );
-    map.insert(
-        VEC_B_NAME.to_string(),
-        VectorValue::Dense(random_dense_vec(rng, VEC_B_DIM)),
-    );
-    map.insert(
-        SPARSE_NAME.to_string(),
-        VectorValue::Sparse(random_sparse_vector(rng)),
-    );
-    map
-}
-
-/// A partial named-vector map (1-2 of the 3 names) — used by UpdateVectors.
-fn random_partial_named_vectors(rng: &mut impl Rng) -> NamedVectors {
-    let names = random_vector_name_subset(rng);
-    let mut map = NamedVectors::default();
-    for name in names {
-        let value = match name.as_str() {
-            VEC_A_NAME => VectorValue::Dense(random_dense_vec(rng, VEC_A_DIM)),
-            VEC_B_NAME => VectorValue::Dense(random_dense_vec(rng, VEC_B_DIM)),
-            SPARSE_NAME => VectorValue::Sparse(random_sparse_vector(rng)),
-            other => panic!("unexpected vector name: {other}"),
-        };
-        map.insert(name, value);
-    }
-    map
-}
-
-/// Random 1-2 distinct vector names.
-fn random_vector_name_subset(rng: &mut impl Rng) -> Vec<VectorNameBuf> {
-    let all = [VEC_A_NAME, VEC_B_NAME, SPARSE_NAME];
-    let n = rng.random_range(1..=2);
-    all.iter()
-        .copied()
-        .sample(rng, n)
-        .into_iter()
-        .map(str::to_string)
-        .collect()
-}
-
-fn random_vector_name(rng: &mut impl Rng) -> &'static str {
-    [VEC_A_NAME, VEC_B_NAME, SPARSE_NAME].choose(rng).unwrap()
-}
-
-/// Build a search query appropriate for the chosen vector name.
-fn random_query_for_name(rng: &mut impl Rng, name: &str) -> VectorValue {
-    match name {
-        VEC_A_NAME => VectorValue::Dense(random_dense_vec(rng, VEC_A_DIM)),
-        VEC_B_NAME => VectorValue::Dense(random_dense_vec(rng, VEC_B_DIM)),
-        SPARSE_NAME => VectorValue::Sparse(random_sparse_vector(rng)),
-        other => panic!("unexpected vector name: {other}"),
-    }
-}
-
-fn random_payload(rng: &mut impl Rng) -> Payload {
-    let mut map = Map::new();
-    map.insert("num".to_string(), Value::from(rng.random_range(0..100i64)));
-    if rng.random_bool(0.5) {
-        map.insert("tag".to_string(), Value::from(random_tag(rng)));
-    }
-    // Always-on fields — payload mutation ops (Set/Overwrite/Delete/Clear) can still drop them.
-    map.insert("f".to_string(), Value::from(*FLOATS.choose(rng).unwrap()));
-    map.insert("b".to_string(), Value::from(rng.random_bool(0.5)));
-    map.insert(
-        "d".to_string(),
-        Value::from(*DATETIMES.choose(rng).unwrap()),
-    );
-    let (lat, lon) = random_geo_coords(rng);
-    let mut geo = Map::new();
-    geo.insert("lat".to_string(), Value::from(lat));
-    geo.insert("lon".to_string(), Value::from(lon));
-    map.insert("g".to_string(), Value::Object(geo));
-    map.insert("t".to_string(), Value::from(*TEXTS.choose(rng).unwrap()));
-    Payload(map)
-}
-
-fn random_geo_coords(rng: &mut impl Rng) -> (f64, f64) {
-    // 0.1-degree snapping: ≈11km separation between adjacent positions, well above any
-    // Haversine FP imprecision a radius filter could land on.
-    let lat = (rng.random_range(GEO_LAT_LO..GEO_LAT_HI) * 10.0).round() / 10.0;
-    let lon = (rng.random_range(GEO_LON_LO..GEO_LON_HI) * 10.0).round() / 10.0;
-    (lat, lon)
-}
-
-fn random_point(rng: &mut impl Rng) -> (PointIdType, NamedVectors, Payload) {
-    (
-        random_id(rng),
-        random_named_vectors(rng),
-        random_payload(rng),
-    )
-}
-
-fn random_distinct_points(
-    rng: &mut impl Rng,
-    range: std::ops::RangeInclusive<usize>,
-) -> Vec<(PointIdType, NamedVectors, Payload)> {
-    let n = rng.random_range(range);
-    let mut seen = AHashSet::new();
-    let mut points = Vec::with_capacity(n);
-    while points.len() < n {
-        let (id, vecs, payload) = random_point(rng);
-        if seen.insert(id) {
-            points.push((id, vecs, payload));
-        }
-    }
-    points
-}
-
-fn random_direction(rng: &mut impl Rng) -> Direction {
-    if rng.random_bool(0.5) {
-        Direction::Asc
-    } else {
-        Direction::Desc
-    }
-}
-
-fn random_recommend_strategy(rng: &mut impl Rng) -> RecommendStrategy {
-    match rng.random_range(0..3) {
-        0 => RecommendStrategy::AverageVector,
-        1 => RecommendStrategy::BestScore,
-        2 => RecommendStrategy::SumScores,
-        _ => unreachable!(),
-    }
-}
-
-fn random_update_mode(rng: &mut impl Rng) -> UpdateMode {
-    match rng.random_range(0..3) {
-        0 => UpdateMode::Upsert,
-        1 => UpdateMode::InsertOnly,
-        2 => UpdateMode::UpdateOnly,
-        _ => unreachable!(),
     }
 }

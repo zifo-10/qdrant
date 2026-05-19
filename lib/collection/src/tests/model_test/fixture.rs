@@ -8,10 +8,7 @@ use common::counter::hardware_accumulator::HwMeasurementAcc;
 use segment::types::{Distance, PayloadFieldSchema, PayloadSchemaType};
 use tempfile::{Builder, TempDir};
 
-use super::{
-    COLLECTION_NAME, PEER_ID, SHARD_COUNT, SPARSE_NAME, VEC_A_DIM, VEC_A_NAME, VEC_B_DIM,
-    VEC_B_NAME,
-};
+use super::{COLLECTION_NAME, INITIAL_ACTIVE, PEER_ID, SHARD_COUNT, VectorKind, kind_of};
 use crate::collection::{Collection, RequestShardTransfer};
 use crate::config::{CollectionConfigInternal, CollectionParams, WalConfig};
 use crate::operations::shared_storage_config::SharedStorageConfig;
@@ -34,25 +31,29 @@ pub(super) async fn fixture() -> (TempDir, TempDir, Collection) {
         wal_retain_closed: 1,
     };
 
-    // Two named dense vectors with different dims (catches shape bugs), plus one sparse name.
+    // Build the initial vector schema from the candidate pool. The remaining (initially
+    // inactive) candidates are reachable through `Op::CreateVectorName` later in the run.
     let mut dense_vectors = BTreeMap::new();
-    dense_vectors.insert(
-        VEC_A_NAME.to_string(),
-        VectorParamsBuilder::new(VEC_A_DIM, Distance::Dot).build(),
-    );
-    dense_vectors.insert(
-        VEC_B_NAME.to_string(),
-        VectorParamsBuilder::new(VEC_B_DIM, Distance::Dot).build(),
-    );
-
     let mut sparse_vectors = BTreeMap::new();
-    sparse_vectors.insert(
-        SPARSE_NAME.to_string(),
-        SparseVectorParams {
-            index: None,
-            modifier: None,
-        },
-    );
+    for name in INITIAL_ACTIVE {
+        match kind_of(name) {
+            VectorKind::Dense(dim) => {
+                dense_vectors.insert(
+                    name.to_string(),
+                    VectorParamsBuilder::new(dim, Distance::Dot).build(),
+                );
+            }
+            VectorKind::Sparse => {
+                sparse_vectors.insert(
+                    name.to_string(),
+                    SparseVectorParams {
+                        index: None,
+                        modifier: None,
+                    },
+                );
+            }
+        }
+    }
 
     let collection_params = CollectionParams {
         vectors: VectorsConfig::Multi(dense_vectors),
