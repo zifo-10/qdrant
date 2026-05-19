@@ -5815,6 +5815,7 @@ dependencies = [
  "config",
  "console-subscriber",
  "constant_time_eq 0.4.2",
+ "env_logger",
  "fs-err",
  "futures",
  "futures-util",

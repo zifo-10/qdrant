@@ -8,7 +8,7 @@ use segment::types::{ExtendedPointId, Payload, PointIdType, VectorNameBuf};
 use serde_json::{Map, Value};
 use sparse::common::sparse_vector::SparseVector;
 
-use super::super::{ID_POOL, Model, VectorKind, VectorValue, kind_of};
+use super::super::{Model, VectorKind, VectorValue, kind_of};
 use super::{NamedVectors, Op, canonical_sparse};
 use crate::operations::point_ops::UpdateMode;
 
@@ -48,8 +48,8 @@ pub(super) fn random_tag(rng: &mut impl Rng) -> &'static str {
     TAGS.choose(rng).unwrap()
 }
 
-fn random_id(rng: &mut impl Rng) -> PointIdType {
-    ExtendedPointId::NumId(rng.random_range(0..ID_POOL))
+fn random_id(rng: &mut impl Rng, id_pool: u64) -> PointIdType {
+    ExtendedPointId::NumId(rng.random_range(0..id_pool))
 }
 
 pub(super) fn random_num(rng: &mut impl Rng) -> i64 {
@@ -59,12 +59,13 @@ pub(super) fn random_num(rng: &mut impl Rng) -> i64 {
 pub(super) fn random_distinct_ids(
     rng: &mut impl Rng,
     range: std::ops::RangeInclusive<usize>,
+    id_pool: u64,
 ) -> Vec<PointIdType> {
     let n = rng.random_range(range);
     let mut seen = AHashSet::new();
     let mut ids = Vec::with_capacity(n);
     while ids.len() < n {
-        let id = random_id(rng);
+        let id = random_id(rng, id_pool);
         if seen.insert(id) {
             ids.push(id);
         }
@@ -88,8 +89,12 @@ pub(super) fn random_existing_ids(
 
 /// When an op needs existing ids but the model is empty, replace it with a simple Upsert so
 /// the workload still makes progress.
-pub(super) fn upsert_fallback(rng: &mut impl Rng, active: &AHashSet<VectorNameBuf>) -> Op {
-    let (id, vecs, payload) = random_point(rng, active);
+pub(super) fn upsert_fallback(
+    rng: &mut impl Rng,
+    active: &AHashSet<VectorNameBuf>,
+    id_pool: u64,
+) -> Op {
+    let (id, vecs, payload) = random_point(rng, active, id_pool);
     Op::Upsert(id, vecs, payload)
 }
 
@@ -218,9 +223,10 @@ fn random_geo_coords(rng: &mut impl Rng) -> (f64, f64) {
 pub(super) fn random_point(
     rng: &mut impl Rng,
     active: &AHashSet<VectorNameBuf>,
+    id_pool: u64,
 ) -> (PointIdType, NamedVectors, Payload) {
     (
-        random_id(rng),
+        random_id(rng, id_pool),
         random_named_vectors(rng, active),
         random_payload(rng),
     )
@@ -230,12 +236,13 @@ pub(super) fn random_distinct_points(
     rng: &mut impl Rng,
     active: &AHashSet<VectorNameBuf>,
     range: std::ops::RangeInclusive<usize>,
+    id_pool: u64,
 ) -> Vec<(PointIdType, NamedVectors, Payload)> {
     let n = rng.random_range(range);
     let mut seen = AHashSet::new();
     let mut points = Vec::with_capacity(n);
     while points.len() < n {
-        let (id, vecs, payload) = random_point(rng, active);
+        let (id, vecs, payload) = random_point(rng, active, id_pool);
         if seen.insert(id) {
             points.push((id, vecs, payload));
         }

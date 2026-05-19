@@ -8,7 +8,7 @@ use common::counter::hardware_accumulator::HwMeasurementAcc;
 use segment::types::{Distance, MultiVectorConfig, PayloadFieldSchema, PayloadSchemaType};
 use tempfile::{Builder, TempDir};
 
-use super::{COLLECTION_NAME, INITIAL_ACTIVE, PEER_ID, SHARD_COUNT, VectorKind, kind_of};
+use super::{COLLECTION_NAME, INITIAL_ACTIVE, PEER_ID, VectorKind, kind_of};
 use crate::collection::{Collection, RequestShardTransfer};
 use crate::config::{CollectionConfigInternal, CollectionParams, WalConfig};
 use crate::operations::shared_storage_config::SharedStorageConfig;
@@ -21,7 +21,7 @@ use crate::shards::replica_set::replica_set_state::ReplicaState;
 use crate::shards::replica_set::{AbortShardTransfer, ChangePeerFromState};
 use crate::shards::shard::{PeerId, ShardId};
 
-pub(super) async fn fixture() -> (TempDir, TempDir, Collection) {
+pub(super) async fn fixture(shard_count: u32) -> (TempDir, TempDir, Collection) {
     let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
     let snapshots_dir = Builder::new().prefix("test_snapshots").tempdir().unwrap();
 
@@ -65,7 +65,7 @@ pub(super) async fn fixture() -> (TempDir, TempDir, Collection) {
     let collection_params = CollectionParams {
         vectors: VectorsConfig::Multi(dense_vectors),
         sparse_vectors: Some(sparse_vectors),
-        shard_number: NonZeroU32::new(SHARD_COUNT).unwrap(),
+        shard_number: NonZeroU32::new(shard_count).unwrap(),
         replication_factor: NonZeroU32::new(1).unwrap(),
         write_consistency_factor: NonZeroU32::new(1).unwrap(),
         ..CollectionParams::empty()
@@ -100,7 +100,7 @@ pub(super) async fn fixture() -> (TempDir, TempDir, Collection) {
         metadata: None,
     };
 
-    let shards: AHashMap<ShardId, HashSet<PeerId>> = (0..SHARD_COUNT)
+    let shards: AHashMap<ShardId, HashSet<PeerId>> = (0..shard_count)
         .map(|i| (i, HashSet::from([PEER_ID])))
         .collect();
 
@@ -125,7 +125,7 @@ pub(super) async fn fixture() -> (TempDir, TempDir, Collection) {
     .await
     .unwrap();
 
-    for shard_id in 0..SHARD_COUNT {
+    for shard_id in 0..shard_count {
         collection
             .set_shard_replica_state(shard_id, PEER_ID, ReplicaState::Active, None)
             .await

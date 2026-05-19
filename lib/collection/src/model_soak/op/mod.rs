@@ -121,6 +121,7 @@ impl Op {
         rng: &mut impl Rng,
         model: &Model,
         active: &AHashSet<VectorNameBuf>,
+        id_pool: u64,
     ) -> Self {
         let workload = WeightedIndex::new([
             35, // Upsert
@@ -197,33 +198,33 @@ impl Op {
 
         match workload.sample(rng) {
             0 => {
-                let (id, vecs, payload) = random_point(rng, active);
+                let (id, vecs, payload) = random_point(rng, active, id_pool);
                 Op::Upsert(id, vecs, payload)
             }
-            1 => Op::UpsertBatch(random_distinct_points(rng, active, 2..=5)),
-            2 => Op::Delete(random_distinct_ids(rng, 1..=3)),
+            1 => Op::UpsertBatch(random_distinct_points(rng, active, 2..=5, id_pool)),
+            2 => Op::Delete(random_distinct_ids(rng, 1..=3, id_pool)),
             3 => Op::DeleteByFilter(random_num(rng)),
             4 => {
                 let Some(ids) = random_existing_ids(rng, model, 3) else {
-                    return upsert_fallback(rng, active);
+                    return upsert_fallback(rng, active, id_pool);
                 };
                 Op::SetPayload(ids, random_payload(rng))
             }
             5 => {
                 let Some(ids) = random_existing_ids(rng, model, 3) else {
-                    return upsert_fallback(rng, active);
+                    return upsert_fallback(rng, active, id_pool);
                 };
                 Op::OverwritePayload(ids, random_payload(rng))
             }
             6 => {
                 let Some(ids) = random_existing_ids(rng, model, 3) else {
-                    return upsert_fallback(rng, active);
+                    return upsert_fallback(rng, active, id_pool);
                 };
                 Op::DeletePayload(ids, random_payload_keys(rng))
             }
             7 => {
                 let Some(ids) = random_existing_ids(rng, model, 3) else {
-                    return upsert_fallback(rng, active);
+                    return upsert_fallback(rng, active, id_pool);
                 };
                 Op::ClearPayload(ids)
             }
@@ -234,7 +235,7 @@ impl Op {
                 PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword),
             ),
             9 => Op::DropIndex("tag".parse().unwrap()),
-            10 => Op::Retrieve(random_distinct_ids(rng, 1..=5)),
+            10 => Op::Retrieve(random_distinct_ids(rng, 1..=5, id_pool)),
             11 => Op::CountByNum(random_num(rng)),
             12 => {
                 let vector_name = random_vector_name(rng, active);
@@ -248,13 +249,13 @@ impl Op {
                 }
             }
             13 => Op::UpsertConditional {
-                points: random_distinct_points(rng, active, 1..=3),
+                points: random_distinct_points(rng, active, 1..=3, id_pool),
                 condition_num: random_num(rng),
                 mode: random_update_mode(rng),
             },
             14 => {
                 let Some(ids) = random_existing_ids(rng, model, 3) else {
-                    return upsert_fallback(rng, active);
+                    return upsert_fallback(rng, active, id_pool);
                 };
                 let mut points = Vec::with_capacity(ids.len());
                 for id in ids {
@@ -268,7 +269,7 @@ impl Op {
             }
             15 => {
                 let Some(ids) = random_existing_ids(rng, model, 3) else {
-                    return upsert_fallback(rng, active);
+                    return upsert_fallback(rng, active, id_pool);
                 };
                 Op::DeleteVectors {
                     ids,
@@ -293,7 +294,7 @@ impl Op {
                     .map(|(id, _)| *id)
                     .collect();
                 if eligible.is_empty() {
-                    return upsert_fallback(rng, active);
+                    return upsert_fallback(rng, active, id_pool);
                 }
                 let n_pos = rng.random_range(1..=3).min(eligible.len());
                 let positive: Vec<PointIdType> = eligible.iter().copied().sample(rng, n_pos);
@@ -320,7 +321,7 @@ impl Op {
                     .filter(|c| !active.contains(c.name))
                     .collect();
                 if inactive.is_empty() {
-                    return upsert_fallback(rng, active);
+                    return upsert_fallback(rng, active, id_pool);
                 }
                 let pick = inactive.choose(rng).unwrap();
                 let config = match pick.kind {
@@ -349,7 +350,7 @@ impl Op {
             23 => {
                 // DeleteVectorName: at least one name must remain active.
                 if active.len() < 2 {
-                    return upsert_fallback(rng, active);
+                    return upsert_fallback(rng, active, id_pool);
                 }
                 let name = active.iter().choose(rng).unwrap().clone();
                 Op::DeleteVectorName(name)

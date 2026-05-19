@@ -19,7 +19,7 @@ workspace = true
 
 [features]
 default = []
-service_debug = ["parking_lot/deadlock_detection"]
+service_debug = ["parking_lot/deadlock_detection", "collection/testing"]
 tracing = [
     "api/tracing",
     "collection/tracing",
@@ -67,6 +67,7 @@ anyhow = "1.0.98"
 futures = { workspace = true }
 futures-util = { workspace = true }
 clap = { workspace = true }
+env_logger = { workspace = true }
 serde_cbor = { workspace = true }
 uuid = { workspace = true }
 sys-info = "0.9.1"
@@ -333,6 +334,13 @@ required-features = ["service_debug"]
 [[bin]]
 name = "segment_inspector"
 path = "src/segment_inspector.rs"
+test = false
+bench = false
+required-features = ["service_debug"]
+
+[[bin]]
+name = "model_soak"
+path = "src/model_soak.rs"
 test = false
 bench = false
 required-features = ["service_debug"]

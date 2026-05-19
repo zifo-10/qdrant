@@ -4,15 +4,15 @@ mod op;
 mod verify;
 
 use ahash::{AHashMap, AHashSet};
+use indicatif::{ProgressBar, ProgressStyle};
+use rand::SeedableRng;
+use rand::rngs::SmallRng;
 use segment::types::{Payload, PointIdType, VectorNameBuf};
 use sparse::common::sparse_vector::SparseVector;
 
 use crate::shards::shard::PeerId;
 
 const PEER_ID: PeerId = 1;
-const SHARD_COUNT: u32 = 3;
-const ID_POOL: u64 = 500;
-const N_OPS: usize = 10000;
 const COLLECTION_NAME: &str = "test";
 
 /// Static metadata for every vector name the test might ever activate. Four names start
@@ -88,19 +88,24 @@ pub(super) enum VectorValue {
     MultiDense(Vec<Vec<f32>>),
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[cfg_attr(target_os = "windows", ignore = "too slow on Windows CI")]
-async fn test_collection_behaves_like_hashmap() {
-    let _ = env_logger::builder().is_test(true).try_init();
-
-    let (collection_dir, snapshots_dir, collection) = fixture::fixture().await;
+/// Soak entrypoint — drives `op_num` randomized operations against a fresh collection,
+/// continuously verifying it against an in-memory model. Reproducible for a given `seed`.
+pub async fn run(seed: u64, op_num: usize, shard_count: u32, id_pool: u64) {
+    let (collection_dir, snapshots_dir, collection) = fixture::fixture(shard_count).await;
     let mut model: Model = AHashMap::new();
     let mut active_names: AHashSet<VectorNameBuf> =
         INITIAL_ACTIVE.iter().map(|s| s.to_string()).collect();
-    let rng = &mut rand::make_rng::<rand::rngs::SmallRng>();
+    let rng = &mut SmallRng::seed_from_u64(seed);
 
-    for i in 0..N_OPS {
-        let op = op::Op::random(rng, &model, &active_names);
+    let bar = ProgressBar::new(op_num as u64);
+    bar.set_style(
+        ProgressStyle::default_bar()
+            .template("[{elapsed_precise}] {wide_bar} {pos}/{len} (eta:{eta})")
+            .expect("Failed to create progress style"),
+    );
+
+    for i in 0..op_num {
+        let op = op::Op::random(rng, &model, &active_names, id_pool);
         log::debug!("op:{i} {op:?}");
         apply::apply(&collection, &mut model, &mut active_names, &op).await;
         assert_eq!(
@@ -108,7 +113,9 @@ async fn test_collection_behaves_like_hashmap() {
             model.len(),
             "count mismatch at op:{i} after {op:?}",
         );
+        bar.inc(1);
     }
+    bar.finish();
 
     log::debug!("all ops applied, verifying live collection against model");
     let live = verify::collect_model_from_collection(&collection).await;
