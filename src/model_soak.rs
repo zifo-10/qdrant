@@ -1,5 +1,6 @@
 use clap::Parser;
 use common::flags::{FeatureFlags, init_feature_flags};
+use common::mmap::MULTI_MMAP_SUPPORT_CHECK_RESULT;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -28,6 +29,9 @@ struct Args {
 async fn main() {
     env_logger::init();
     init_feature_flags(FeatureFlags::default());
+    // The fixture writes to /tmp (tmpfs/ext4) which supports mmap fine — skip the filesystem
+    // probe `main.rs` does for production storage paths.
+    let _ = MULTI_MMAP_SUPPORT_CHECK_RESULT.set(true);
     let args = Args::parse();
     println!(
         "model_soak: seed={} op_num={} shard_count={} id_pool={}",
