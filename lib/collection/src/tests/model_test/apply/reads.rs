@@ -4,7 +4,9 @@ use ahash::AHashSet;
 use api::rest::RecommendStrategy;
 use common::counter::hardware_accumulator::HwMeasurementAcc;
 use segment::data_types::order_by::{Direction, OrderBy, OrderByInterface, OrderValue};
-use segment::data_types::vectors::{NamedQuery, VectorInternal, VectorStructInternal};
+use segment::data_types::vectors::{
+    MultiDenseVectorInternal, NamedQuery, VectorInternal, VectorStructInternal,
+};
 use segment::types::{PointIdType, SearchParams, VectorNameBuf, WithPayloadInterface, WithVector};
 use shard::query::query_enum::QueryEnum;
 use shard::scroll::ScrollRequestInternal;
@@ -64,6 +66,23 @@ fn assert_named_vectors_match(
                     &canonical_sparse(a),
                     b,
                     "sparse vector `{name}` mismatch for id {id:?}",
+                );
+            }
+            (VectorInternal::MultiDense(a), VectorValue::MultiDense(b)) => {
+                // Internal stores `{ flattened_vectors, dim }`; un-flatten into rows for
+                // direct comparison against the model's `Vec<Vec<f32>>`.
+                assert!(
+                    a.dim > 0 && a.flattened_vectors.len() % a.dim == 0,
+                    "multi-dense vector `{name}` has malformed internal shape for id {id:?}",
+                );
+                let returned_rows: Vec<Vec<f32>> = a
+                    .flattened_vectors
+                    .chunks(a.dim)
+                    .map(<[f32]>::to_vec)
+                    .collect();
+                assert_eq!(
+                    &returned_rows, b,
+                    "multi-dense vector `{name}` mismatch for id {id:?}",
                 );
             }
             (other_a, other_b) => panic!(
@@ -136,6 +155,9 @@ pub(super) async fn apply_search(
     let internal_query = match query {
         VectorValue::Dense(v) => VectorInternal::Dense(v.clone()),
         VectorValue::Sparse(s) => VectorInternal::Sparse(s.clone()),
+        VectorValue::MultiDense(matrix) => VectorInternal::MultiDense(
+            MultiDenseVectorInternal::try_from_matrix(matrix.clone()).expect("non-empty matrix"),
+        ),
     };
     let named_query = NamedQuery::new(internal_query, vector_name);
     let results = collection
@@ -174,7 +196,9 @@ pub(super) async fn apply_search(
     // For sparse search, the effective candidate set is "points with non-zero overlap with the
     // query" rather than "all points with the vector populated", which is data-dependent and
     // smaller than `candidate_count`. So sparse search is always an upper bound.
-    let strict = exact && matches!(query, VectorValue::Dense(_));
+    // Multi-dense (MaxSim) over an exact scan should also return every candidate, so it
+    // can use the strict equality path alongside plain dense exact.
+    let strict = exact && matches!(query, VectorValue::Dense(_) | VectorValue::MultiDense(_));
     if strict {
         assert_eq!(
             results.len(),

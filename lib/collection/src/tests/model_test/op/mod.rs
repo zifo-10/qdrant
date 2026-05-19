@@ -18,8 +18,8 @@ use segment::data_types::vector_name_config::{
 };
 use segment::json_path::JsonPath;
 use segment::types::{
-    Condition, Distance, FieldCondition, Filter, Match, Payload, PayloadFieldSchema,
-    PayloadSchemaType, PointIdType, VectorNameBuf,
+    Condition, Distance, FieldCondition, Filter, Match, MultiVectorConfig, Payload,
+    PayloadFieldSchema, PayloadSchemaType, PointIdType, VectorNameBuf,
 };
 use sparse::common::sparse_vector::SparseVector;
 
@@ -332,6 +332,12 @@ impl Op {
                     }),
                     VectorKind::Sparse => VectorNameConfig::sparse(SparseVectorConfig {
                         modifier: None,
+                        datatype: None,
+                    }),
+                    VectorKind::MultiDense(dim) => VectorNameConfig::dense(DenseVectorConfig {
+                        size: dim as usize,
+                        distance: Distance::Dot,
+                        multivector_config: Some(MultiVectorConfig::default()),
                         datatype: None,
                     }),
                 };

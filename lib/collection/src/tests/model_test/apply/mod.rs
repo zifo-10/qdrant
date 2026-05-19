@@ -137,6 +137,7 @@ fn to_named_persisted(vecs: &NamedVectors) -> VectorStructPersisted {
         let persisted = match value {
             VectorValue::Dense(v) => VectorPersisted::Dense(v.clone()),
             VectorValue::Sparse(s) => VectorPersisted::Sparse(s.clone()),
+            VectorValue::MultiDense(matrix) => VectorPersisted::MultiDense(matrix.clone()),
         };
         map.insert(name.clone(), persisted);
     }

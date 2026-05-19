@@ -71,9 +71,7 @@ fn named_output_to_model(
         let v = match value {
             VectorOutput::Dense(v) => VectorValue::Dense(v),
             VectorOutput::Sparse(sv) => VectorValue::Sparse(canonical_sparse(&sv)),
-            other @ VectorOutput::MultiDense(_) => {
-                panic!("unexpected vector variant for `{name}`: {other:?}")
-            }
+            VectorOutput::MultiDense(matrix) => VectorValue::MultiDense(matrix),
         };
         out.insert(name, v);
     }

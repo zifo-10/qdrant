@@ -5,7 +5,7 @@ use std::sync::Arc;
 use ahash::AHashMap;
 use common::budget::ResourceBudget;
 use common::counter::hardware_accumulator::HwMeasurementAcc;
-use segment::types::{Distance, PayloadFieldSchema, PayloadSchemaType};
+use segment::types::{Distance, MultiVectorConfig, PayloadFieldSchema, PayloadSchemaType};
 use tempfile::{Builder, TempDir};
 
 use super::{COLLECTION_NAME, INITIAL_ACTIVE, PEER_ID, SHARD_COUNT, VectorKind, kind_of};
@@ -51,6 +51,13 @@ pub(super) async fn fixture() -> (TempDir, TempDir, Collection) {
                         modifier: None,
                     },
                 );
+            }
+            VectorKind::MultiDense(dim) => {
+                // The builder has no `with_multivector_config`; set the field on the built
+                // `VectorParams` directly to mark this dense slot as a ColBERT-style multi-vec.
+                let mut params = VectorParamsBuilder::new(dim, Distance::Dot).build();
+                params.multivector_config = Some(MultiVectorConfig::default());
+                dense_vectors.insert(name.to_string(), params);
             }
         }
     }

@@ -153,7 +153,15 @@ fn random_vector_for_name(rng: &mut impl Rng, name: &str) -> VectorValue {
     match kind_of(name) {
         VectorKind::Dense(dim) => VectorValue::Dense(random_dense_vec(rng, dim)),
         VectorKind::Sparse => VectorValue::Sparse(random_sparse_vector(rng)),
+        VectorKind::MultiDense(dim) => VectorValue::MultiDense(random_multi_dense(rng, dim)),
     }
+}
+
+/// 2-4 rows of `dim`-wide dense vectors. Row count varies per point — exercises the
+/// engine's variable-length matrix storage.
+fn random_multi_dense(rng: &mut impl Rng, dim: u64) -> Vec<Vec<f32>> {
+    let rows = rng.random_range(2..=4);
+    (0..rows).map(|_| random_dense_vec(rng, dim)).collect()
 }
 
 /// Random 1-2 distinct names from the active set (callers gate on `active` being non-empty).

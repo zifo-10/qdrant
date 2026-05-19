@@ -15,7 +15,7 @@ const ID_POOL: u64 = 500;
 const N_OPS: usize = 10000;
 const COLLECTION_NAME: &str = "test";
 
-/// Static metadata for every vector name the test might ever activate. Three names start
+/// Static metadata for every vector name the test might ever activate. Four names start
 /// active in the fixture; the remaining two are exclusively reachable through
 /// `Op::CreateVectorName`.
 pub(super) const ALL_CANDIDATES: &[VectorCandidate] = &[
@@ -39,10 +39,14 @@ pub(super) const ALL_CANDIDATES: &[VectorCandidate] = &[
         name: "u",
         kind: VectorKind::Sparse,
     },
+    VectorCandidate {
+        name: "m",
+        kind: VectorKind::MultiDense(4),
+    },
 ];
 
 /// Names present in the collection schema at fixture time.
-pub(super) const INITIAL_ACTIVE: &[&str] = &["a", "b", "s"];
+pub(super) const INITIAL_ACTIVE: &[&str] = &["a", "b", "s", "m"];
 
 pub(super) struct VectorCandidate {
     pub(super) name: &'static str,
@@ -53,6 +57,9 @@ pub(super) struct VectorCandidate {
 pub(super) enum VectorKind {
     Dense(u64),
     Sparse,
+    /// ColBERT-style multi-vector: each point stores a matrix of `dim`-wide rows. Scoring
+    /// uses MaxSim across query rows × stored rows.
+    MultiDense(u64),
 }
 
 pub(super) fn kind_of(name: &str) -> VectorKind {
@@ -77,6 +84,8 @@ pub(super) enum VectorValue {
     /// Stored canonicalized: sorted by index, zero-valued entries dropped. The engine returns
     /// sparse vectors in this form, so storing them canonically makes round-trip equality work.
     Sparse(SparseVector),
+    /// ColBERT-style multi-vector: a matrix of rows, each of the configured dim.
+    MultiDense(Vec<Vec<f32>>),
 }
 
 #[tokio::test(flavor = "multi_thread")]
