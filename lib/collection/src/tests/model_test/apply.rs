@@ -1,35 +1,42 @@
+use std::collections::HashMap;
+
 use ahash::AHashSet;
 use api::rest::RecommendStrategy;
 use common::counter::hardware_accumulator::HwMeasurementAcc;
 use segment::data_types::order_by::{Direction, OrderBy, OrderByInterface, OrderValue};
-use segment::data_types::vectors::{NamedQuery, VectorStructInternal};
+use segment::data_types::vectors::{NamedQuery, VectorInternal, VectorStructInternal};
 use segment::json_path::JsonPath;
 use segment::types::{
-    Payload, PayloadFieldSchema, PointIdType, SearchParams, WithPayloadInterface, WithVector,
+    Payload, PayloadFieldSchema, PointIdType, SearchParams, VectorNameBuf, WithPayloadInterface,
+    WithVector,
 };
 use shard::query::query_enum::QueryEnum;
 use shard::scroll::ScrollRequestInternal;
 
-use super::Model;
-use super::op::{Op, has_num, match_num_filter, match_tag_filter, num_matches, tag_matches};
+use super::op::{
+    NamedVectors, Op, canonical_sparse, has_num, match_num_filter, match_tag_filter,
+    model_entry_from, num_matches, tag_matches,
+};
+use super::{Model, VectorValue};
 use crate::collection::Collection;
 use crate::operations::CollectionUpdateOperations;
 use crate::operations::payload_ops::{DeletePayloadOp, PayloadOps, SetPayloadOp};
 use crate::operations::point_ops::{
-    ConditionalInsertOperationInternal, PointInsertOperationsInternal, PointOperations,
-    PointStructPersisted, UpdateMode, VectorStructPersisted, WriteOrdering,
+    ConditionalInsertOperationInternal, PointIdsList, PointInsertOperationsInternal,
+    PointOperations, PointStructPersisted, UpdateMode, VectorPersisted, VectorStructPersisted,
+    WriteOrdering,
 };
 use crate::operations::shard_selector_internal::ShardSelectorInternal;
 use crate::operations::types::{
     CoreSearchRequest, CountRequestInternal, PointRequestInternal, RecommendExample,
-    RecommendRequestInternal,
+    RecommendRequestInternal, UsingVector,
 };
 use crate::operations::vector_ops::{PointVectorsPersisted, UpdateVectorsOp, VectorOperations};
 use crate::recommendations::recommend_by;
 
 pub(super) async fn apply(collection: &Collection, model: &mut Model, op: &Op) {
     match op {
-        Op::Upsert(id, vec, payload) => apply_upsert(collection, model, *id, vec, payload).await,
+        Op::Upsert(id, vecs, payload) => apply_upsert(collection, model, *id, vecs, payload).await,
         Op::UpsertBatch(points) => apply_upsert_batch(collection, model, points).await,
         Op::Delete(ids) => apply_delete(collection, model, ids).await,
         Op::DeleteByFilter(num) => apply_delete_by_filter(collection, model, *num).await,
@@ -43,11 +50,23 @@ pub(super) async fn apply(collection: &Collection, model: &mut Model, op: &Op) {
         Op::DropIndex(field) => apply_drop_index(collection, field).await,
         Op::Retrieve(ids) => apply_retrieve(collection, model, ids).await,
         Op::Search {
+            vector_name,
             query,
             limit,
             exact,
             filter_num,
-        } => apply_search(collection, model, query, *limit, *exact, *filter_num).await,
+        } => {
+            apply_search(
+                collection,
+                model,
+                vector_name,
+                query,
+                *limit,
+                *exact,
+                *filter_num,
+            )
+            .await
+        }
         Op::CountByNum(num) => apply_count_by_num(collection, model, *num).await,
         Op::UpsertConditional {
             points,
@@ -58,6 +77,12 @@ pub(super) async fn apply(collection: &Collection, model: &mut Model, op: &Op) {
             points,
             condition_num,
         } => apply_update_vectors(collection, model, points, *condition_num).await,
+        Op::DeleteVectors { ids, names } => {
+            apply_delete_vectors(collection, model, ids, names).await
+        }
+        Op::DeleteVectorsByFilter { num, names } => {
+            apply_delete_vectors_by_filter(collection, model, *num, names).await
+        }
         Op::ScrollFilteredByNum(num) => apply_scroll_filtered_by_num(collection, model, *num).await,
         Op::CountByTag(tag) => apply_count_by_tag(collection, model, tag).await,
         Op::ScrollFilteredByTag(tag) => apply_scroll_filtered_by_tag(collection, model, tag).await,
@@ -67,7 +92,19 @@ pub(super) async fn apply(collection: &Collection, model: &mut Model, op: &Op) {
             negative,
             limit,
             strategy,
-        } => apply_recommend(collection, model, positive, negative, *limit, *strategy).await,
+            vector_name,
+        } => {
+            apply_recommend(
+                collection,
+                model,
+                positive,
+                negative,
+                *limit,
+                *strategy,
+                vector_name,
+            )
+            .await
+        }
     }
 }
 
@@ -108,37 +145,50 @@ fn assert_id_sets_eq(
     );
 }
 
+/// Convert the test-side `NamedVectors` into the on-the-wire `VectorStructPersisted::Named`.
+fn to_named_persisted(vecs: &NamedVectors) -> VectorStructPersisted {
+    let mut map: HashMap<VectorNameBuf, VectorPersisted> = HashMap::new();
+    for (name, value) in vecs {
+        let persisted = match value {
+            VectorValue::Dense(v) => VectorPersisted::Dense(v.clone()),
+            VectorValue::Sparse(s) => VectorPersisted::Sparse(s.clone()),
+        };
+        map.insert(name.clone(), persisted);
+    }
+    VectorStructPersisted::Named(map)
+}
+
 // ───── per-variant handlers ────────────────────────────────────────────────
 
 async fn apply_upsert(
     collection: &Collection,
     model: &mut Model,
     id: PointIdType,
-    vec: &[f32],
+    vecs: &NamedVectors,
     payload: &Payload,
 ) {
     let point = PointStructPersisted {
         id,
-        vector: VectorStructPersisted::Single(vec.to_vec()),
+        vector: to_named_persisted(vecs),
         payload: Some(payload.clone()),
     };
     let upsert = CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
         PointInsertOperationsInternal::PointsList(vec![point]),
     ));
     apply_update(collection, upsert, "upsert").await;
-    model.insert(id, (vec.to_vec(), payload.clone()));
+    model.insert(id, model_entry_from(vecs, payload));
 }
 
 async fn apply_upsert_batch(
     collection: &Collection,
     model: &mut Model,
-    points: &[(PointIdType, Vec<f32>, Payload)],
+    points: &[(PointIdType, NamedVectors, Payload)],
 ) {
     let persisted: Vec<_> = points
         .iter()
-        .map(|(id, vec, payload)| PointStructPersisted {
+        .map(|(id, vecs, payload)| PointStructPersisted {
             id: *id,
-            vector: VectorStructPersisted::Single(vec.clone()),
+            vector: to_named_persisted(vecs),
             payload: Some(payload.clone()),
         })
         .collect();
@@ -146,8 +196,8 @@ async fn apply_upsert_batch(
         PointInsertOperationsInternal::PointsList(persisted),
     ));
     apply_update(collection, upsert, "batch upsert").await;
-    for (id, vec, payload) in points {
-        model.insert(*id, (vec.clone(), payload.clone()));
+    for (id, vecs, payload) in points {
+        model.insert(*id, model_entry_from(vecs, payload));
     }
 }
 
@@ -166,7 +216,7 @@ async fn apply_delete_by_filter(collection: &Collection, model: &mut Model, num:
         match_num_filter(num),
     ));
     apply_update(collection, delete, "delete by filter").await;
-    model.retain(|_, (_, payload)| !num_matches(payload, num));
+    model.retain(|_, entry| !num_matches(&entry.payload, num));
 }
 
 async fn apply_set_payload(
@@ -183,9 +233,9 @@ async fn apply_set_payload(
     }));
     apply_update(collection, op, "set payload").await;
     for id in ids {
-        if let Some((_, existing)) = model.get_mut(id) {
+        if let Some(entry) = model.get_mut(id) {
             for (k, v) in &payload.0 {
-                existing.0.insert(k.clone(), v.clone());
+                entry.payload.0.insert(k.clone(), v.clone());
             }
         }
     }
@@ -206,8 +256,8 @@ async fn apply_overwrite_payload(
         }));
     apply_update(collection, op, "overwrite payload").await;
     for id in ids {
-        if let Some((_, existing)) = model.get_mut(id) {
-            *existing = payload.clone();
+        if let Some(entry) = model.get_mut(id) {
+            entry.payload = payload.clone();
         }
     }
 }
@@ -226,9 +276,9 @@ async fn apply_delete_payload(
         }));
     apply_update(collection, op, "delete payload").await;
     for id in ids {
-        if let Some((_, existing)) = model.get_mut(id) {
+        if let Some(entry) = model.get_mut(id) {
             for k in keys {
-                existing.0.remove(&k.to_string());
+                entry.payload.0.remove(&k.to_string());
             }
         }
     }
@@ -240,8 +290,8 @@ async fn apply_clear_payload(collection: &Collection, model: &mut Model, ids: &[
     });
     apply_update(collection, op, "clear payload").await;
     for id in ids {
-        if let Some((_, existing)) = model.get_mut(id) {
-            *existing = Payload::default();
+        if let Some(entry) = model.get_mut(id) {
+            entry.payload = Payload::default();
         }
     }
 }
@@ -294,23 +344,57 @@ async fn apply_retrieve(collection: &Collection, model: &Model, ids: &[PointIdTy
         );
     }
     for record in &records {
-        let (model_vec, model_payload) = model
+        let entry = model
             .get(&record.id)
             .unwrap_or_else(|| panic!("retrieve returned unknown id {:?}", record.id));
-        let actual_vec = match record.vector.as_ref().expect("retrieve vector missing") {
-            VectorStructInternal::Single(v) => v,
-            other => panic!("unexpected retrieve vector variant: {other:?}"),
+        let named = match record.vector.as_ref().expect("retrieve vector missing") {
+            VectorStructInternal::Named(m) => m,
+            other => panic!("expected Named vector struct, got {other:?}"),
         };
-        assert_eq!(
-            actual_vec, model_vec,
-            "retrieve vector mismatch for id {:?}",
-            record.id,
-        );
+        assert_named_vectors_match(named, &entry.vectors, record.id);
         let actual_payload = record.payload.clone().unwrap_or_default();
         assert_eq!(
-            &actual_payload, model_payload,
+            &actual_payload, &entry.payload,
             "retrieve payload mismatch for id {:?}",
             record.id,
+        );
+    }
+}
+
+/// Compare a returned `HashMap<VectorName, VectorInternal>` against the model's `NamedVectors`.
+fn assert_named_vectors_match(
+    returned: &HashMap<VectorNameBuf, VectorInternal>,
+    expected: &NamedVectors,
+    id: PointIdType,
+) {
+    // Returned names should be a subset of expected (vectors may have been deleted from a point;
+    // the engine returns whatever is currently present).
+    for (name, ret_vec) in returned {
+        let exp = expected.get(name).unwrap_or_else(|| {
+            panic!("retrieve for {id:?} returned vector `{name}` that the model doesn't have")
+        });
+        match (ret_vec, exp) {
+            (VectorInternal::Dense(a), VectorValue::Dense(b)) => {
+                assert_eq!(a, b, "dense vector `{name}` mismatch for id {id:?}");
+            }
+            (VectorInternal::Sparse(a), VectorValue::Sparse(b)) => {
+                assert_eq!(
+                    &canonical_sparse(a),
+                    b,
+                    "sparse vector `{name}` mismatch for id {id:?}",
+                );
+            }
+            (other_a, other_b) => panic!(
+                "vector type mismatch for `{name}` id {id:?}: engine returned {other_a:?}, \
+                 model has {other_b:?}",
+            ),
+        }
+    }
+    // Each model-side vector should also appear in the returned map.
+    for (name, _) in expected {
+        assert!(
+            returned.contains_key(name),
+            "retrieve for {id:?} is missing vector `{name}` that the model has",
         );
     }
 }
@@ -318,15 +402,21 @@ async fn apply_retrieve(collection: &Collection, model: &Model, ids: &[PointIdTy
 async fn apply_search(
     collection: &Collection,
     model: &Model,
-    query: &[f32],
+    vector_name: &str,
+    query: &VectorValue,
     limit: usize,
     exact: bool,
     filter_num: Option<i64>,
 ) {
+    let internal_query = match query {
+        VectorValue::Dense(v) => VectorInternal::Dense(v.clone()),
+        VectorValue::Sparse(s) => VectorInternal::Sparse(s.clone()),
+    };
+    let named_query = NamedQuery::new(internal_query, vector_name);
     let results = collection
         .search(
             CoreSearchRequest {
-                query: QueryEnum::Nearest(NamedQuery::default_dense(query.to_vec())),
+                query: QueryEnum::Nearest(named_query),
                 filter: filter_num.map(match_num_filter),
                 params: Some(SearchParams {
                     exact,
@@ -345,40 +435,49 @@ async fn apply_search(
         )
         .await
         .expect("search failed");
-    let candidate_count = match filter_num {
-        None => model.len(),
-        Some(n) => model.values().filter(|(_, p)| num_matches(p, n)).count(),
-    };
+    // Candidates = points that (a) have the queried vector populated and (b) pass the optional
+    // filter. Points missing the vector aren't searchable.
+    let candidate_count = model
+        .values()
+        .filter(|entry| entry.vectors.contains_key(vector_name))
+        .filter(|entry| filter_num.is_none_or(|n| num_matches(&entry.payload, n)))
+        .count();
     let expected_len = limit.min(candidate_count);
-    // For exact=true we have an exact scan so the result is exactly the top-k.
-    // For exact=false (HNSW), the graph may legally return fewer than expected when the filter
-    // is restrictive or recall is below 1.0, so we only assert an upper bound.
-    if exact {
+    // For dense exact=true we have an exact scan so the result is exactly the top-k.
+    // For dense exact=false (HNSW), the engine may legally return fewer than expected when the
+    // filter is restrictive or recall is below 1.0.
+    // For sparse search, the effective candidate set is "points with non-zero overlap with the
+    // query" rather than "all points with the vector populated", which is data-dependent and
+    // smaller than `candidate_count`. So sparse search is always an upper bound.
+    let strict = exact && matches!(query, VectorValue::Dense(_));
+    if strict {
         assert_eq!(
             results.len(),
             expected_len,
-            "search(exact, filter={filter_num:?}) returned {} points, expected {}",
+            "search(exact, name={vector_name}, filter={filter_num:?}) returned {} points, expected {}",
             results.len(),
             expected_len,
         );
     } else {
         assert!(
             results.len() <= expected_len,
-            "search(hnsw, filter={filter_num:?}) returned {} points, expected at most {}",
+            "search(approx, name={vector_name}, filter={filter_num:?}) returned {} points, expected at most {}",
             results.len(),
             expected_len,
         );
     }
     for record in &results {
+        let entry = model
+            .get(&record.id)
+            .unwrap_or_else(|| panic!("search returned unknown id {:?}", record.id));
         assert!(
-            model.contains_key(&record.id),
-            "search returned unknown id {:?}",
+            entry.vectors.contains_key(vector_name),
+            "search returned id {:?} that doesn't have vector `{vector_name}`",
             record.id,
         );
         if let Some(n) = filter_num {
-            let payload = &model[&record.id].1;
             assert!(
-                num_matches(payload, n),
+                num_matches(&entry.payload, n),
                 "search(filter num=={n}) returned id {:?} that does not match",
                 record.id,
             );
@@ -401,22 +500,25 @@ async fn apply_count_by_num(collection: &Collection, model: &Model, num: i64) {
         .await
         .expect("count by filter failed")
         .count;
-    let expected = model.values().filter(|(_, p)| num_matches(p, num)).count();
+    let expected = model
+        .values()
+        .filter(|entry| num_matches(&entry.payload, num))
+        .count();
     assert_eq!(actual, expected, "count(num=={num}) mismatch");
 }
 
 async fn apply_upsert_conditional(
     collection: &Collection,
     model: &mut Model,
-    points: &[(PointIdType, Vec<f32>, Payload)],
+    points: &[(PointIdType, NamedVectors, Payload)],
     condition_num: i64,
     mode: UpdateMode,
 ) {
     let persisted: Vec<_> = points
         .iter()
-        .map(|(id, vec, payload)| PointStructPersisted {
+        .map(|(id, vecs, payload)| PointStructPersisted {
             id: *id,
-            vector: VectorStructPersisted::Single(vec.clone()),
+            vector: to_named_persisted(vecs),
             payload: Some(payload.clone()),
         })
         .collect();
@@ -428,18 +530,18 @@ async fn apply_upsert_conditional(
         }),
     );
     apply_update(collection, conditional, "conditional upsert").await;
-    for (id, vec, payload) in points {
+    for (id, vecs, payload) in points {
         let existing = model.get(id);
         let should_apply = match (mode, existing) {
             (UpdateMode::Upsert, None) => true,
-            (UpdateMode::Upsert, Some((_, p))) => num_matches(p, condition_num),
+            (UpdateMode::Upsert, Some(entry)) => num_matches(&entry.payload, condition_num),
             (UpdateMode::InsertOnly, None) => true,
             (UpdateMode::InsertOnly, Some(_)) => false,
             (UpdateMode::UpdateOnly, None) => false,
-            (UpdateMode::UpdateOnly, Some((_, p))) => num_matches(p, condition_num),
+            (UpdateMode::UpdateOnly, Some(entry)) => num_matches(&entry.payload, condition_num),
         };
         if should_apply {
-            model.insert(*id, (vec.clone(), payload.clone()));
+            model.insert(*id, model_entry_from(vecs, payload));
         }
     }
 }
@@ -447,14 +549,14 @@ async fn apply_upsert_conditional(
 async fn apply_update_vectors(
     collection: &Collection,
     model: &mut Model,
-    points: &[(PointIdType, Vec<f32>)],
+    points: &[(PointIdType, NamedVectors)],
     condition_num: Option<i64>,
 ) {
     let persisted: Vec<_> = points
         .iter()
-        .map(|(id, vec)| PointVectorsPersisted {
+        .map(|(id, vecs)| PointVectorsPersisted {
             id: *id,
-            vector: VectorStructPersisted::Single(vec.clone()),
+            vector: to_named_persisted(vecs),
         })
         .collect();
     let op = CollectionUpdateOperations::VectorOperation(VectorOperations::UpdateVectors(
@@ -464,11 +566,56 @@ async fn apply_update_vectors(
         },
     ));
     apply_update(collection, op, "update vectors").await;
-    for (id, vec) in points {
-        if let Some((existing_vec, payload)) = model.get_mut(id) {
-            let passes = condition_num.is_none_or(|n| num_matches(payload, n));
+    for (id, partial) in points {
+        if let Some(entry) = model.get_mut(id) {
+            let passes = condition_num.is_none_or(|n| num_matches(&entry.payload, n));
             if passes {
-                *existing_vec = vec.clone();
+                for (name, value) in partial {
+                    entry.vectors.insert(name.clone(), value.clone());
+                }
+            }
+        }
+    }
+}
+
+async fn apply_delete_vectors(
+    collection: &Collection,
+    model: &mut Model,
+    ids: &[PointIdType],
+    names: &[VectorNameBuf],
+) {
+    let op = CollectionUpdateOperations::VectorOperation(VectorOperations::DeleteVectors(
+        PointIdsList {
+            points: ids.to_vec(),
+            shard_key: None,
+        },
+        names.to_vec(),
+    ));
+    apply_update(collection, op, "delete vectors").await;
+    for id in ids {
+        if let Some(entry) = model.get_mut(id) {
+            for name in names {
+                entry.vectors.remove(name);
+            }
+        }
+    }
+}
+
+async fn apply_delete_vectors_by_filter(
+    collection: &Collection,
+    model: &mut Model,
+    num: i64,
+    names: &[VectorNameBuf],
+) {
+    let op = CollectionUpdateOperations::VectorOperation(VectorOperations::DeleteVectorsByFilter(
+        match_num_filter(num),
+        names.to_vec(),
+    ));
+    apply_update(collection, op, "delete vectors by filter").await;
+    for entry in model.values_mut() {
+        if num_matches(&entry.payload, num) {
+            for name in names {
+                entry.vectors.remove(name);
             }
         }
     }
@@ -495,7 +642,7 @@ async fn apply_scroll_filtered_by_num(collection: &Collection, model: &Model, nu
     let returned: AHashSet<PointIdType> = scroll.points.iter().map(|r| r.id).collect();
     let expected: AHashSet<PointIdType> = model
         .iter()
-        .filter(|(_, (_, p))| num_matches(p, num))
+        .filter(|(_, entry)| num_matches(&entry.payload, num))
         .map(|(id, _)| *id)
         .collect();
     assert_id_sets_eq(&returned, &expected, &format!("scroll(num=={num})"));
@@ -516,7 +663,10 @@ async fn apply_count_by_tag(collection: &Collection, model: &Model, tag: &str) {
         .await
         .expect("count by tag failed")
         .count;
-    let expected = model.values().filter(|(_, p)| tag_matches(p, tag)).count();
+    let expected = model
+        .values()
+        .filter(|entry| tag_matches(&entry.payload, tag))
+        .count();
     assert_eq!(actual, expected, "count(tag=={tag:?}) mismatch");
 }
 
@@ -541,7 +691,7 @@ async fn apply_scroll_filtered_by_tag(collection: &Collection, model: &Model, ta
     let returned: AHashSet<PointIdType> = scroll.points.iter().map(|r| r.id).collect();
     let expected: AHashSet<PointIdType> = model
         .iter()
-        .filter(|(_, (_, p))| tag_matches(p, tag))
+        .filter(|(_, entry)| tag_matches(&entry.payload, tag))
         .map(|(id, _)| *id)
         .collect();
     assert_id_sets_eq(&returned, &expected, &format!("scroll(tag=={tag:?})"));
@@ -587,8 +737,9 @@ async fn apply_scroll_ordered(collection: &Collection, model: &Model, direction:
 
     // 1. order_value must match the model's `num` for each returned id.
     for (id, n) in &returned {
-        let payload = &model.get(id).expect("ordered scroll returned unknown id").1;
-        let model_num = payload
+        let entry = model.get(id).expect("ordered scroll returned unknown id");
+        let model_num = entry
+            .payload
             .0
             .get("num")
             .and_then(|v| v.as_i64())
@@ -616,7 +767,7 @@ async fn apply_scroll_ordered(collection: &Collection, model: &Model, direction:
     let returned_ids: AHashSet<PointIdType> = returned.iter().map(|(id, _)| *id).collect();
     let expected_ids: AHashSet<PointIdType> = model
         .iter()
-        .filter(|(_, (_, p))| has_num(p))
+        .filter(|(_, entry)| has_num(&entry.payload))
         .map(|(id, _)| *id)
         .collect();
     assert_id_sets_eq(&returned_ids, &expected_ids, "ordered scroll");
@@ -629,6 +780,7 @@ async fn apply_recommend(
     negative: &[PointIdType],
     limit: usize,
     strategy: RecommendStrategy,
+    vector_name: &str,
 ) {
     let results = recommend_by(
         RecommendRequestInternal {
@@ -642,6 +794,7 @@ async fn apply_recommend(
                 .collect(),
             limit,
             strategy: Some(strategy),
+            using: Some(UsingVector::Name(vector_name.to_string())),
             ..Default::default()
         },
         collection,
@@ -655,20 +808,31 @@ async fn apply_recommend(
     .expect("recommend failed");
 
     let excluded: AHashSet<PointIdType> = positive.iter().chain(negative.iter()).copied().collect();
-    let candidate_count = model.len().saturating_sub(excluded.len());
+    // Candidate points must (a) not be excluded and (b) have the requested vector populated.
+    let candidate_count = model
+        .iter()
+        .filter(|(id, _)| !excluded.contains(id))
+        .filter(|(_, entry)| entry.vectors.contains_key(vector_name))
+        .count();
     let expected_len = limit.min(candidate_count);
-    // `recommend_by` defaults to `params: None` which lowers to an HNSW search; the graph
-    // may legally return fewer than expected, so we only assert an upper bound.
+    // `recommend_by` defaults to `params: None` which lowers to an approximate search; we only
+    // assert an upper bound.
     assert!(
         results.len() <= expected_len,
-        "recommend({strategy:?}) returned {} points, expected at most {}",
+        "recommend(name={vector_name}, {strategy:?}) returned {} points, expected at most {}",
         results.len(),
         expected_len,
     );
     for record in &results {
+        let entry = model.get(&record.id).unwrap_or_else(|| {
+            panic!(
+                "recommend({strategy:?}) returned unknown id {:?}",
+                record.id
+            )
+        });
         assert!(
-            model.contains_key(&record.id),
-            "recommend({strategy:?}) returned unknown id {:?}",
+            entry.vectors.contains_key(vector_name),
+            "recommend returned id {:?} that doesn't have vector `{vector_name}`",
             record.id,
         );
         assert!(

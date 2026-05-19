@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -8,11 +8,14 @@ use common::counter::hardware_accumulator::HwMeasurementAcc;
 use segment::types::{Distance, PayloadFieldSchema, PayloadSchemaType};
 use tempfile::{Builder, TempDir};
 
-use super::{COLLECTION_NAME, DIM, PEER_ID, SHARD_COUNT};
+use super::{
+    COLLECTION_NAME, PEER_ID, SHARD_COUNT, SPARSE_NAME, VEC_A_DIM, VEC_A_NAME, VEC_B_DIM,
+    VEC_B_NAME,
+};
 use crate::collection::{Collection, RequestShardTransfer};
 use crate::config::{CollectionConfigInternal, CollectionParams, WalConfig};
 use crate::operations::shared_storage_config::SharedStorageConfig;
-use crate::operations::types::VectorsConfig;
+use crate::operations::types::{SparseVectorParams, VectorsConfig};
 use crate::operations::vector_params_builder::VectorParamsBuilder;
 use crate::optimizers_builder::OptimizersConfig;
 use crate::shards::channel_service::ChannelService;
@@ -31,8 +34,29 @@ pub(super) async fn fixture() -> (TempDir, TempDir, Collection) {
         wal_retain_closed: 1,
     };
 
+    // Two named dense vectors with different dims (catches shape bugs), plus one sparse name.
+    let mut dense_vectors = BTreeMap::new();
+    dense_vectors.insert(
+        VEC_A_NAME.to_string(),
+        VectorParamsBuilder::new(VEC_A_DIM, Distance::Dot).build(),
+    );
+    dense_vectors.insert(
+        VEC_B_NAME.to_string(),
+        VectorParamsBuilder::new(VEC_B_DIM, Distance::Dot).build(),
+    );
+
+    let mut sparse_vectors = BTreeMap::new();
+    sparse_vectors.insert(
+        SPARSE_NAME.to_string(),
+        SparseVectorParams {
+            index: None,
+            modifier: None,
+        },
+    );
+
     let collection_params = CollectionParams {
-        vectors: VectorsConfig::Single(VectorParamsBuilder::new(DIM, Distance::Dot).build()),
+        vectors: VectorsConfig::Multi(dense_vectors),
+        sparse_vectors: Some(sparse_vectors),
         shard_number: NonZeroU32::new(SHARD_COUNT).unwrap(),
         replication_factor: NonZeroU32::new(1).unwrap(),
         write_consistency_factor: NonZeroU32::new(1).unwrap(),

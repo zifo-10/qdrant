@@ -1,12 +1,15 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use api::rest::VectorStructOutput;
+use ahash::AHashMap;
+use api::rest::{VectorOutput, VectorStructOutput};
 use common::counter::hardware_accumulator::HwMeasurementAcc;
 use common::types::{DetailsLevel, TelemetryDetail};
-use segment::types::{WithPayloadInterface, WithVector};
+use segment::types::{VectorNameBuf, WithPayloadInterface, WithVector};
 use shard::scroll::ScrollRequestInternal;
 
-use super::Model;
+use super::op::canonical_sparse;
+use super::{Model, ModelEntry, VectorValue};
 use crate::collection::Collection;
 use crate::operations::shard_selector_internal::ShardSelectorInternal;
 use crate::operations::types::CountRequestInternal;
@@ -49,12 +52,30 @@ pub(super) async fn collect_model_from_collection(collection: &Collection) -> Mo
 
     let mut out = Model::new();
     for record in scroll.points {
-        let vector = match record.vector.expect("vector missing in scroll result") {
-            VectorStructOutput::Single(v) => v,
-            other => panic!("unexpected vector variant: {other:?}"),
+        let named = match record.vector.expect("vector missing in scroll result") {
+            VectorStructOutput::Named(m) => m,
+            other => panic!("expected Named vector struct, got {other:?}"),
         };
+        let vectors = named_output_to_model(named);
         let payload = record.payload.unwrap_or_default();
-        out.insert(record.id, (vector, payload));
+        out.insert(record.id, ModelEntry { vectors, payload });
+    }
+    out
+}
+
+fn named_output_to_model(
+    named: HashMap<VectorNameBuf, VectorOutput>,
+) -> AHashMap<VectorNameBuf, VectorValue> {
+    let mut out = AHashMap::default();
+    for (name, value) in named {
+        let v = match value {
+            VectorOutput::Dense(v) => VectorValue::Dense(v),
+            VectorOutput::Sparse(sv) => VectorValue::Sparse(canonical_sparse(&sv)),
+            other @ VectorOutput::MultiDense(_) => {
+                panic!("unexpected vector variant for `{name}`: {other:?}")
+            }
+        };
+        out.insert(name, v);
     }
     out
 }
@@ -67,16 +88,16 @@ pub(super) fn assert_matches_model(actual: &Model, expected: &Model, ctx: &str) 
         actual.len(),
         expected.len(),
     );
-    for (id, (expected_vec, expected_payload)) in expected {
-        let (actual_vec, actual_payload) = actual
+    for (id, expected_entry) in expected {
+        let actual_entry = actual
             .get(id)
             .unwrap_or_else(|| panic!("{ctx}: missing id {id:?}"));
         assert_eq!(
-            actual_vec, expected_vec,
-            "{ctx}: vector mismatch for id {id:?}",
+            actual_entry.vectors, expected_entry.vectors,
+            "{ctx}: vectors mismatch for id {id:?}",
         );
         assert_eq!(
-            actual_payload, expected_payload,
+            actual_entry.payload, expected_entry.payload,
             "{ctx}: payload mismatch for id {id:?}",
         );
     }

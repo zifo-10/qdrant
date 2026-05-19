@@ -4,18 +4,40 @@ mod op;
 mod verify;
 
 use ahash::AHashMap;
-use segment::types::{Payload, PointIdType};
+use segment::types::{Payload, PointIdType, VectorNameBuf};
+use sparse::common::sparse_vector::SparseVector;
 
 use crate::shards::shard::PeerId;
 
-const DIM: u64 = 4;
 const PEER_ID: PeerId = 1;
 const SHARD_COUNT: u32 = 3;
 const ID_POOL: u64 = 500;
 const N_OPS: usize = 10000;
 const COLLECTION_NAME: &str = "test";
 
-type Model = AHashMap<PointIdType, (Vec<f32>, Payload)>;
+// Named vectors declared by the fixture. Every point always populates all three on initial
+// upsert; ops like `UpdateVectors`/`DeleteVectors` change the per-point map after that.
+pub(super) const VEC_A_NAME: &str = "a";
+pub(super) const VEC_A_DIM: u64 = 4;
+pub(super) const VEC_B_NAME: &str = "b";
+pub(super) const VEC_B_DIM: u64 = 6;
+pub(super) const SPARSE_NAME: &str = "s";
+
+type Model = AHashMap<PointIdType, ModelEntry>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ModelEntry {
+    pub(super) vectors: AHashMap<VectorNameBuf, VectorValue>,
+    pub(super) payload: Payload,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum VectorValue {
+    Dense(Vec<f32>),
+    /// Stored canonicalized: sorted by index, zero-valued entries dropped. The engine returns
+    /// sparse vectors in this form, so storing them canonically makes round-trip equality work.
+    Sparse(SparseVector),
+}
 
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(target_os = "windows", ignore = "too slow on Windows CI")]
