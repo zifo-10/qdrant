@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ahash::AHashMap;
 use common::budget::ResourceBudget;
 use common::counter::hardware_accumulator::HwMeasurementAcc;
 use segment::types::{Distance, MultiVectorConfig, PayloadFieldSchema, PayloadSchemaType};
-use tempfile::{Builder, TempDir};
 
 use super::{COLLECTION_NAME, INITIAL_ACTIVE, PEER_ID, VectorKind, kind_of};
 use crate::collection::{Collection, RequestShardTransfer};
@@ -21,9 +21,26 @@ use crate::shards::replica_set::replica_set_state::ReplicaState;
 use crate::shards::replica_set::{AbortShardTransfer, ChangePeerFromState};
 use crate::shards::shard::{PeerId, ShardId};
 
-pub(super) async fn fixture(shard_count: u32) -> (TempDir, TempDir, Collection) {
-    let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
-    let snapshots_dir = Builder::new().prefix("test_snapshots").tempdir().unwrap();
+/// Build a fresh soak collection rooted at `storage_path`. Creates `collection/` and
+/// `snapshots/` subdirs; refuses to run if either already exists (so that post-mortem state
+/// from a previous crashed run is not silently overwritten).
+pub(super) async fn fixture(
+    shard_count: u32,
+    storage_path: &Path,
+) -> (PathBuf, PathBuf, Collection) {
+    let collection_dir = storage_path.join("collection");
+    let snapshots_dir = storage_path.join("snapshots");
+    for dir in [&collection_dir, &snapshots_dir] {
+        if dir.exists() {
+            panic!(
+                "{} already exists — remove it (or pick a different --storage-path) before \
+                 starting a new soak run",
+                dir.display(),
+            );
+        }
+        fs_err::create_dir_all(dir)
+            .unwrap_or_else(|e| panic!("failed to create {}: {e:?}", dir.display()));
+    }
 
     let wal_config = WalConfig {
         wal_capacity_mb: 1,
@@ -107,8 +124,8 @@ pub(super) async fn fixture(shard_count: u32) -> (TempDir, TempDir, Collection) 
     let collection = Collection::new(
         COLLECTION_NAME.to_string(),
         PEER_ID,
-        collection_dir.path(),
-        snapshots_dir.path(),
+        &collection_dir,
+        &snapshots_dir,
         &config,
         Arc::new(SharedStorageConfig::default()),
         CollectionShardDistribution { shards },
@@ -157,15 +174,12 @@ pub(super) async fn fixture(shard_count: u32) -> (TempDir, TempDir, Collection) 
     (collection_dir, snapshots_dir, collection)
 }
 
-pub(super) async fn reopen_collection(
-    collection_dir: &TempDir,
-    snapshots_dir: &TempDir,
-) -> Collection {
+pub(super) async fn reopen_collection(collection_dir: &Path, snapshots_dir: &Path) -> Collection {
     Collection::load(
         COLLECTION_NAME.to_string(),
         PEER_ID,
-        collection_dir.path(),
-        snapshots_dir.path(),
+        collection_dir,
+        snapshots_dir,
         Arc::new(SharedStorageConfig::default()),
         ChannelService::default(),
         dummy_on_replica_failure(),

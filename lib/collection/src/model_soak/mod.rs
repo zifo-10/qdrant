@@ -3,6 +3,8 @@ mod fixture;
 mod op;
 mod verify;
 
+use std::path::Path;
+
 use ahash::{AHashMap, AHashSet};
 use indicatif::{ProgressBar, ProgressStyle};
 use rand::SeedableRng;
@@ -90,8 +92,13 @@ pub(super) enum VectorValue {
 
 /// Soak entrypoint — drives `op_num` randomized operations against a fresh collection,
 /// continuously verifying it against an in-memory model. Reproducible for a given `seed`.
-pub async fn run(seed: u64, op_num: usize, shard_count: u32, id_pool: u64) {
-    let (collection_dir, snapshots_dir, collection) = fixture::fixture(shard_count).await;
+///
+/// Storage is rooted at `storage_path` (created if missing). Collection and snapshot data
+/// persist past the run for post-mortem inspection — subsequent runs refuse to start until
+/// the path is cleared.
+pub async fn run(seed: u64, op_num: usize, shard_count: u32, id_pool: u64, storage_path: &Path) {
+    let (collection_dir, snapshots_dir, collection) =
+        fixture::fixture(shard_count, storage_path).await;
     let mut model: Model = AHashMap::new();
     let mut active_names: AHashSet<VectorNameBuf> =
         INITIAL_ACTIVE.iter().map(|s| s.to_string()).collect();
